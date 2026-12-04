@@ -56,7 +56,7 @@ const ID = "quota";
 // gateway, so the two halves can really be different builds. `tests/test_widget_version.py`
 // fails when they drift; a mismatch found at runtime is surfaced in the pane
 // instead of looking like a broken feature.
-const WIDGET_VERSION = "3.1.0";
+const WIDGET_VERSION = "3.2.0";
 
 // Module-level ctx handle (set in register). The data hook below needs it.
 let CTX = null;
@@ -416,6 +416,11 @@ function applyStoredAll() {
 // Inlined as path data so the widget renders offline — no CDN fetch at render.
 // Providers without an entry fall back to a text monogram badge.
 const PROVIDER_SVGS = {
+	// Local request ledger glyph, deliberately not a claim of provider telemetry.
+	nvidia: {
+		viewBox: "0 0 24 24",
+		body: '<path d="M4 3h16v18H4V3zm2 2v14h12V5H6zm2 2h8v2H8V7zm0 4h8v2H8v-2zm0 4h5v2H8v-2z"></path>',
+	},
 	anthropic: {
 		viewBox: "0 0 24 24",
 		body: '<path d="M13.827 3.52h3.603L24 20h-3.603l-6.57-16.48zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 9.959L8.453 7.687 6.205 13.48H10.7z"></path>',
@@ -518,6 +523,8 @@ const PROVIDER_SVGS = {
 // (what the model picker shows). Visual style matches the main model menu:
 // neutral theme tokens, no brand colors.
 const PROVIDER_META = {
+	groq: { name: "Groq", mono: "GQ" },
+	nvidia: { name: "NVIDIA", mono: "NV" },
 	anthropic: { name: "Anthropic", mono: "A" },
 	"openai-codex": { name: "OpenAI Codex", mono: "O" },
 	nous: { name: "Nous Portal", mono: "N" },
@@ -631,6 +638,72 @@ function remainingPct(w) {
 	const n = Number(used);
 	if (!Number.isFinite(n)) return null;
 	return Math.max(0, Math.min(100, Math.round(100 - n)));
+}
+
+// Projection marker: expected REMAINING share at reset, in the same unit as
+// the bar next to it ("→ 43.7%" = this much left when the period resets).
+function forecastRemaining(w) {
+	const p = w?.forecast?.projected_percent;
+	if (p == null || !Number.isFinite(p)) return null;
+	return Math.max(0, Math.min(100, Number((100 - p).toFixed(1))));
+}
+
+// Burn pace next to the projection: %/h for windows ending within ~1.5 days,
+// %/d for weekly/monthly ones. Same rule everywhere, including OpenAI/Codex.
+function forecastPace(w) {
+	const f = w && w.forecast;
+	// Local pace (last ~minute step) when the history has one; otherwise the
+	// recent-window rate that drives the projection.
+	const rate = f?.local_rate_percent_per_hour ?? f?.rate_percent_per_hour;
+	const resetMs = w && w.reset_at ? Date.parse(w.reset_at) : NaN;
+	if (!Number.isFinite(rate) || !Number.isFinite(resetMs)) return null;
+	const perDay = (resetMs - Date.now()) / 3600000 > 36;
+	const value = perDay ? rate * 24 : rate;
+	return `${value.toFixed(1)}%/${perDay ? "d" : "h"}`;
+}
+
+function ForecastMarker({ w }) {
+	const fr = forecastRemaining(w);
+	if (fr == null) return null;
+	const pace = forecastPace(w);
+	return jsx("span", {
+		style: { color: toneColor(toneForRemaining(fr)), marginInlineStart: 4 },
+		children: pace == null ? `→ ${fr}%` : `→ ${fr}% (${pace})`,
+	});
+}
+
+// Keep the wallet separate from subscription gauges. A stale cache from an
+// older backend can still contain both legacy rows.
+function quotaWindows(pid, provider) {
+	const windows = asWindowList(provider?.windows);
+	return baseProviderId(pid) === "nous"
+		? windows.filter((w) => w.label !== "Money" && w.label !== "Free quota")
+		: windows;
+}
+
+function providerBalanceText(pid, balance) {
+	if (baseProviderId(pid) !== "nous" || balance.currency !== "USD") return balanceText(balance);
+	return new Intl.NumberFormat(intlTag(), { style: "currency", currency: "USD" }).format(balance.total_balance);
+}
+
+function localRequests(provider) {
+	return provider?.unavailable_reason ? null : asProvider(provider?.local_requests);
+}
+
+function localRequestsLine(local) {
+	return `${local.rolling_60s ?? "?"}/60s · ${local.utc_day ?? "?"}/UTC day${local.coverage === "recording-failure" ? " · Recording failure" : local.coverage === "incompatible-httpx" ? " · Collector incompatible" : ""}${local.inflight_or_unknown ? " · ? in-flight" : ""}`;
+}
+
+function localRequestFacts(local) {
+	const models = Object.entries(asProvider(local.per_model) || {}).map(([model, count]) => `${model}: ${count} attempts / UTC day`);
+	return [
+		local.coverage_note || "Recorded dispatches only; continuous coverage unknown.",
+		`Coverage: ${local.coverage} · enabled: ${local.enabled}`,
+		`HTTP 429: ${local.rate_limited ?? "?"} · HTTP errors: ${local.http_errors ?? "?"} · transport errors: ${local.transport_errors ?? "?"} · in-flight/unknown: ${local.inflight_or_unknown ?? "?"}`,
+		`Body complete: ${local.body_complete ?? "?"} · closed early: ${local.closed_early ?? "?"} · body errors: ${local.body_errors ?? "?"} (not inference-completion proof)`,
+		`Last Retry-After: ${local.last_retry_after || "—"} · coverage start: ${local.coverage_start ?? "—"}`,
+		...models,
+	];
 }
 
 // A provider record comes from a JSON cache file that a truncated write, a
@@ -1307,13 +1380,15 @@ async function quotaCli(scope, argv, timeoutMs = CLI_TIMEOUT_MS, options) {
 }
 
 /** Out-of-band refresh: at most one in flight, never awaited by the UI. */
-async function refreshQuotaCache(scope) {
+async function refreshQuotaCache(scope, grokInterval = null) {
 	if (!scope) return false;
 	const key = JSON.stringify([scope.connectionId, scope.profile]);
 	if (_refreshInFlight.has(key)) return false;
 	_refreshInFlight.add(key);
 	try {
-		await quotaCli(scope, ["quota", "refresh"]);
+		const argv = ["quota", "refresh"];
+		if (grokInterval != null) argv.push("--provider", "grok", "--max-age", String(Math.max(5, grokInterval)));
+		await quotaCli(scope, argv);
 		return true;
 	} catch {
 		return false;
@@ -1359,8 +1434,11 @@ function useQuota() {
 				!Number.isFinite(Number(rawAge)) ||
 				Number(rawAge) >= intervalSec;
 			// Fire the refresh off the poll path and update when it lands.
-			if (stale) {
-				void refreshQuotaCache(scope).then((refreshed) => {
+			const grok = data?.grok_refresh;
+			const grokStale = grok?.oauth_configured === true
+				&& (grok.needs_refresh || !Number.isFinite(grok.age_s) || grok.age_s >= intervalSec);
+			if (stale || grokStale) {
+				void refreshQuotaCache(scope, stale ? null : intervalSec).then((refreshed) => {
 					if (refreshed) qc.invalidateQueries({ queryKey });
 				});
 			}
@@ -1415,20 +1493,23 @@ function QuotaChipWithBar() {
 	let worst = null;
 	let worstLabel = "";
 	let worstProvider = null;
+	let worstPid = null;
 	for (const [pid, p] of providers) {
 		if (!isProviderEnabled(pid)) continue;
-		const r = p?.unavailable_reason ? null : p?.display_accounts ? p.display_remaining : worstWindow(p);
+		const r = p?.unavailable_reason ? null : p?.display_accounts ? p.display_remaining : worstWindow(baseProviderId(pid) === "nous" ? { windows: quotaWindows(pid, p) } : p);
 		if (r == null) continue;
 		if (worst == null || r < worst) {
 			worst = r;
 			worstLabel = providerDisplayName(pid, p);
 			worstProvider = p;
+			worstPid = pid;
 		}
 	}
+	const local = providers.filter(([pid, p]) => isProviderEnabled(pid) && (localRequests(p) || (pid === "groq" && isConfigured(p))));
 	if (worst == null) {
 		// Unknown Codex cannot be ranked. Keep it alongside the existing
 		// balance-only fallback; money has no meaningful worst percentage.
-		const fallback = providers.filter(([pid, p]) => isProviderEnabled(pid) && (p?.display_accounts || accountFacts(p).balances.length));
+		const fallback = providers.filter(([pid, p]) => isProviderEnabled(pid) && (p?.display_accounts || accountFacts(p).balances.length || local.some(([localId]) => pid === localId)));
 		if (fallback.length === 1 && fallback[0][1]?.display_accounts) return jsx(ProviderChip, { pid: fallback[0][0], provider: fallback[0][1], alert: alerts(fallback[0][0], fallback[0][1]), special: fallback[0][0] === "openai-codex" ? special : null });
 		return fallback.length
 			? jsx("span", { className: "inline-flex h-full items-center", children: fallback.map(([pid, p]) => jsx(ProviderChip, { pid, provider: p, alert: alerts(pid, p), special: pid === "openai-codex" ? special : null, key: pid })) })
@@ -1439,7 +1520,8 @@ function QuotaChipWithBar() {
 	const alert = mergeChipAlerts(providers.filter(([pid]) => isProviderEnabled(pid)).map(([pid, p]) => alerts(pid, p)));
 	const tone = toneForRemaining(worst);
 	const tip = makeWorstTip(worstLabel, worst, data && data.providers, stale, special);
-	const valueText = worstLabel + " " + (worstProvider?.display_accounts ? codexValue(worst) : fmtPct(worst));
+	const wallet = worstPid === "nous" ? accountFacts(worstProvider).balances.find((b) => b.currency === "USD") : null;
+	const valueText = worstLabel + " " + (wallet ? `${providerBalanceText(worstPid, wallet)} · ` : "") + (worstProvider?.display_accounts ? codexValue(worst) : fmtPct(worst));
 	const button = jsxs("button", {
 		type: "button",
 		"aria-label": valueText + chipAlertAria(alert) + " · " + tr("chipQuotaOpen"),
@@ -1459,7 +1541,8 @@ function QuotaChipWithBar() {
 			jsx(ChipAlert, { alert }),
 		],
 	});
-	return jsx(ChipPopover, { tip, kind: "quota", width: 300, card: (close) => jsx(QuotaCard, { close }), children: button });
+	const chip = jsx(ChipPopover, { tip, kind: "quota", width: 300, card: (close) => jsx(QuotaCard, { close }), children: button });
+	return local.length ? jsx("span", { className: "inline-flex h-full items-center", children: [chip, ...local.map(([pid, p]) => jsx(ProviderChip, { pid, provider: p }, pid))] }) : chip;
 }
 
 // Only explicit saved labels are display text; never infer an identity.
@@ -1559,10 +1642,12 @@ function codexAccountsTip(provider, special) {
 
 function ProviderChip({ pid, provider, alert = null, special = null }) {
 	const cachedRemaining = provider?.display_stale ? provider.display_cached_remaining : provider?.display_remaining;
-	const r = provider && provider.unavailable_reason ? null : provider?.display_accounts ? cachedRemaining : worstWindow(provider);
+	const r = provider && provider.unavailable_reason ? null : provider?.display_accounts ? cachedRemaining : worstWindow(baseProviderId(pid) === "nous" ? { windows: quotaWindows(pid, provider) } : provider);
 	const staleValue = Boolean(provider?.display_accounts && provider.display_stale && r != null);
 	const facts = accountFacts(provider);
-	const value = provider?.display_accounts ? codexValue(r) : provider && provider.unavailable_reason ? tr("valueUnavailable") : r != null ? fmtPct(r) : facts.balances.length ? facts.balances.map((b) => balanceText(b)).join(" · ") : facts.available === true ? tr("valueAvailable") : facts.available === false ? tr("valueUnavailable") : "—";
+	const local = localRequests(provider);
+	const wallet = baseProviderId(pid) === "nous" ? facts.balances.find((b) => b.currency === "USD") : null;
+	const value = local ? localRequestsLine(local) : wallet ? providerBalanceText(pid, wallet) : pid === "groq" && isConfigured(provider) ? "Quota unknown" : provider?.display_accounts ? codexValue(r) : provider && provider.unavailable_reason ? tr("valueUnavailable") : r != null ? fmtPct(r) : facts.balances.length ? facts.balances.map((b) => balanceText(b)).join(" · ") : facts.available === true ? tr("valueAvailable") : facts.available === false ? tr("valueUnavailable") : "—";
 	const tone = provider?.display_accounts ? (provider.display_stale ? "muted" : toneForRemaining(r)) : providerTone(provider);
 	const dot = toneColor(tone);
 	const label = providerDisplayName(pid, provider);
@@ -1699,12 +1784,14 @@ function makeProviderTip(pid, provider, special) {
 		return lines.join("\n");
 	}
 	const lines = providerWindowLines(pid, provider);
+	const local = localRequests(provider);
+	if (local) lines.push(localRequestsLine(local), "Remaining quota unknown", ...localRequestFacts(local));
 	const facts = accountFacts(provider);
-	lines.push(...facts.balances.map((b) => tr("accountBalanceLine", balanceText(b))));
+	lines.push(...facts.balances.map((b) => tr("accountBalanceLine", providerBalanceText(pid, b))));
 	if (facts.available != null) lines.push(tr("apiCallsAvailable", facts.available));
 	if (provider.plan) lines.unshift(tr("planLine", provider.plan));
 	lines.unshift(name);
-	if (details.length) lines.push(...details);
+	if (details.length) lines.push(...details.filter((d) => typeof d === "string" && !asWindowList(provider.windows).some((w) => d.startsWith(`${w.label}: прогноз`))));
 	lines.push(tr("chipQuotaOpen"));
 	return lines.join("\n");
 }
@@ -1726,13 +1813,15 @@ function providerGroupTip(entries) {
 // Shared: turn a provider's windows into tooltip lines like
 // "  Session · 21% left · resets 5d 19h" / "  5.3 Codex Spark · 5h · 8% left · resets 3h 52m"
 function providerWindowLines(pid, provider) {
-	const windows = asWindowList(provider && provider.windows);
+	const windows = quotaWindows(pid, provider);
 	const out = [];
 	for (const w of windows) {
 		const r = remainingPct(w);
 		const reset = w.reset_at ? formatReset(w.reset_at, "relative") : "";
+		const projected = forecastRemaining(w);
+		const pace = forecastPace(w);
 		out.push(
-			`  ${w.label || tr("windowFallback")} · ${r == null ? "—" : tr("valueLeft", fmtPct(r))}${reset ? ` · ${tr("resetsAt", reset)}` : ""}`,
+			`  ${w.label || tr("windowFallback")} · ${r == null ? "—" : tr("valueLeft", fmtPct(r))}${reset ? ` · ${tr("resetsAt", reset)}` : ""}${projected == null ? "" : ` · → ${projected}%${pace ? ` (${pace})` : ""}`}${w.evidence?.unknown_reason ? ` · ${w.evidence.unknown_reason}` : ""}`,
 		);
 	}
 	return out;
@@ -2073,9 +2162,12 @@ function QuotaBar({ value, tone }) {
 
 // Layout A: a quota window is one compact row: label, exact value and a thin
 // remaining bar. Unknown stays an empty track with "—", never 0%.
-function WindowBar({ r, tone }) {
+function WindowBar({ r, tone, label }) {
 	return jsx("span", {
-		"aria-hidden": true,
+		role: label && r != null ? "progressbar" : undefined,
+		"aria-label": label && r != null ? label : undefined,
+		"aria-valuenow": label && r != null ? r : undefined,
+		"aria-hidden": label && r != null ? undefined : true,
 		style: { display: "block", height: 4, borderRadius: 2, background: "var(--ui-stroke-tertiary)", overflow: "hidden", minWidth: 0 },
 		children: r == null
 			? null
@@ -2083,7 +2175,7 @@ function WindowBar({ r, tone }) {
 	});
 }
 
-function WindowTile({ w, resetFormat }) {
+function WindowTile({ w, resetFormat, forecastOn }) {
 	const t = useQT();
 	const r = remainingPct(w);
 	const tone = toneForRemaining(r);
@@ -2093,18 +2185,18 @@ function WindowTile({ w, resetFormat }) {
 	return jsxs("div", {
 		"data-window": label,
 		"data-window-bar": r,
-		title: [label, r == null ? "—" : `${fmtPct(r)} ${t("left")}`, full].filter(Boolean).join(" · "),
+		title: [label, r == null ? "—" : `${fmtPct(r)} ${t("left")}`, full, w.evidence?.unknown_reason].filter(Boolean).join(" · "),
 		style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "center", gap: "2px 8px", minWidth: 0 },
 		children: [
 			jsx("span", { style: { ...UI.meta, color: "var(--ui-text-secondary)", overflowWrap: "anywhere" }, children: label }, "label"),
-			jsx("span", {
+			jsxs("span", {
 				style: { ...UI.num, fontSize: "0.75rem", fontWeight: 600, color: "var(--ui-text-primary)", textAlign: "end", whiteSpace: "nowrap" },
-				children: r == null ? "—" : `${fmtPct(r)} ${t("left")}`,
+				children: [r == null ? "—" : `${fmtPct(r)} ${t("left")}`, forecastOn ? jsx(ForecastMarker, { w }) : null],
 			}, "value"),
-			jsx("span", { style: { gridColumn: "1 / -1" }, children: jsx(WindowBar, { r, tone }) }, "bar"),
+			jsx("span", { style: { gridColumn: "1 / -1" }, children: jsx(WindowBar, { r, tone, label }) }, "bar"),
 			// Shown in both pane-detail modes: "% left" is hard to act on
 			// without knowing when the window refills (#77).
-			reset ? jsx("span", { "data-window-reset": "", style: { ...UI.tiny, ...UI.num, gridColumn: "1 / -1", ...UI.ellipsis }, children: reset }, "reset") : null,
+			reset ? jsx("span", { "data-window-reset": "", style: { ...UI.tiny, ...UI.num, gridColumn: "1 / -1", ...UI.ellipsis }, children: t("reset", reset) }, "reset") : null,
 		],
 	});
 }
@@ -2115,10 +2207,11 @@ function WindowTile({ w, resetFormat }) {
 function ProviderRow({ id, provider, monitor, page = false, headerExtra, special }) {
 	const t = useQT();
 	const resetFormat = useValue(resetFormatAtom);
-	// 'dense' = every window and detail line; 'clean' = just the rings and
-	// their reset times, except OpenRouter's essential key/wallet scope details.
+	// Both modes show windows and reset times. Clean mode omits most details.
 	const paneDetail = useValue(paneDetailAtom);
 	const dense = paneDetail !== "clean";
+	const forecastOn = useValue(quotaForecastAtom);
+	const local = localRequests(provider);
 	const reason = provider ? provider.unavailable_reason : "no-data";
 	const details = asList(provider && provider.details);
 	const facts = accountFacts(provider);
@@ -2160,8 +2253,8 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 		});
 	}
 
-	const windows = asWindowList(provider && provider.windows);
-	if (windows.length === 0 && details.length === 0 && facts.balances.length === 0 && facts.available == null) {
+	const windows = quotaWindows(id, provider);
+	if (!local && windows.length === 0 && details.length === 0 && facts.balances.length === 0 && facts.available == null) {
 		return jsxs("div", {
 			className: "flex items-center gap-2 rounded-lg border px-3 py-2 opacity-60",
 			style: { ...cardStyle, background: "transparent" },
@@ -2178,6 +2271,7 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 	const tone = providerTone(provider);
 	const forecasts = monitor
 		? windows
+				.filter((w) => forecastRemaining(w) == null)
 				.map((w) => ({ w, forecast: forecastFor(burnFor(monitor.burnMap, id, provider, w.label), w, monitor.nowSec) }))
 				.filter((f) => f.forecast)
 		: [];
@@ -2189,7 +2283,8 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 			}))
 		: [];
 	const detailLines = details.filter(
-		(d) => (dense || id === "openrouter" || (baseProviderId(id) === "anthropic" && /^Observed /.test(d))) && (facts.available == null || !/^API calls available: (yes|no)$/.test(d)),
+		(d) => typeof d === "string" && !asWindowList(provider.windows).some((w) => d.startsWith(`${w.label}: прогноз`))
+			&& (dense || id === "openrouter" || (baseProviderId(id) === "anthropic" && /^Observed /.test(d))) && (facts.available == null || !/^API calls available: (yes|no)$/.test(d)),
 	);
 
 	return jsxs("div", {
@@ -2209,10 +2304,12 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 							headerExtra || null,
 						],
 					}),
-					provider.plan ? jsx(Pill, { color: "var(--ui-text-secondary)", children: provider.plan }) : null,
+					id === "nous" && facts.balances.length
+						? jsx("span", { style: UI.num, children: facts.balances.map((b) => providerBalanceText(id, b)).join(" · ") })
+						: provider.plan ? jsx(Pill, { color: "var(--ui-text-secondary)", children: provider.plan }) : null,
 				],
 			}),
-			...facts.balances.map((b) =>
+			...(id === "nous" ? [] : facts.balances).map((b) =>
 				jsxs("div", {
 					key: `balance-${b.currency}`,
 					children: [
@@ -2224,11 +2321,25 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 			facts.available != null
 				? jsx("div", { style: UI.secondary, children: t("apiCallsAvailable", facts.available) })
 				: null,
+			local ? jsxs("div", {
+				style: UI.col,
+				children: [
+					...[["Local · Rolling 60s", local.rolling_60s], ["Local · UTC day", local.utc_day]].map(([label, count]) => jsxs("div", {
+						style: UI.col,
+						children: [
+							jsxs("span", { style: { ...UI.row, justifyContent: "space-between" }, children: [label, count == null ? "Not observed" : `${count} attempts`] }),
+							jsx(WindowBar, { r: null }),
+						],
+					}, label)),
+					jsx("div", { style: UI.meta, children: `Remaining quota unknown${local.coverage === "recording-failure" ? " · Recording failure" : local.coverage === "incompatible-httpx" ? " · Collector incompatible" : ""}` }),
+					...(dense ? localRequestFacts(local).map((line, i) => jsx("div", { style: UI.meta, children: line }, `local-${i}`)) : []),
+				],
+			}) : null,
 			windows.length
 				? jsx("div", {
 						"data-windows": true,
 						style: { display: "grid", gridTemplateColumns: page ? "repeat(auto-fill, minmax(180px, 1fr))" : "minmax(0, 1fr)", gap: "8px 16px" },
-						children: windows.map((w, i) => jsx(WindowTile, { w, resetFormat }, `${id}-w-${i}`)),
+						children: windows.map((w, i) => jsx(WindowTile, { w, resetFormat, forecastOn }, `${id}-w-${i}`)),
 					})
 				: null,
 			// Agent monitor extras: burn rate / "fills before reset" per window and
@@ -5456,7 +5567,7 @@ function ContextChip() {
 
 // ---- quota card ----
 
-function QuotaCardWindow({ w, nowMs }) {
+function QuotaCardWindow({ w, nowMs, forecastOn }) {
 	const t = useQT();
 	const r = remainingPct(w);
 	const tone = toneForRemaining(r);
@@ -5470,7 +5581,7 @@ function QuotaCardWindow({ w, nowMs }) {
 		style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "center", gap: "2px 8px", minWidth: 0 },
 		children: [
 			jsx("span", { style: { ...UI.meta, color: "var(--ui-text-secondary)", ...UI.ellipsis }, children: label }, "label"),
-			jsx("span", { style: { ...UI.num, fontSize: "0.6875rem", fontWeight: 600, color: "var(--ui-text-primary)", whiteSpace: "nowrap" }, children: r == null ? "—" : fmtPct(r) }, "value"),
+			jsxs("span", { style: { ...UI.num, fontSize: "0.6875rem", fontWeight: 600, color: "var(--ui-text-primary)", whiteSpace: "nowrap" }, children: [r == null ? "—" : fmtPct(r), forecastOn ? jsx(ForecastMarker, { w }) : null] }, "value"),
 			jsx("span", { style: { gridColumn: "1 / -1" }, children: jsx(WindowBar, { r, tone }) }, "bar"),
 			reset ? jsx("span", { style: { ...UI.tiny, ...UI.num, gridColumn: "1 / -1", lineHeight: 1.1 }, children: `↻ ${reset}` }, "reset") : null,
 		],
@@ -5491,7 +5602,7 @@ function QuotaCard({ close }) {
 	// selection; only never-configured rows stay hidden.
 	const entries = providerEntries(data && data.providers).filter(
 		([pid, p]) => isProviderEnabled(pid) && p && !isUnconfigured(p)
-			&& (isNoData(p) || asWindowList(p.windows).length || accountFacts(p).balances.length),
+			&& (isNoData(p) || asWindowList(p.windows).length || accountFacts(p).balances.length || localRequests(p)),
 	);
 	const toQuota = () => {
 		close();
@@ -5505,9 +5616,11 @@ function QuotaCard({ close }) {
 		onLink: toQuota,
 		children: entries.length
 			? entries.map(([pid, p], i) => {
-					const windows = asWindowList(p.windows);
+					const windows = quotaWindows(pid, p);
+					const local = localRequests(p);
 					const forecasts = forecastOn
 						? windows
+								.filter((w) => forecastRemaining(w) == null)
 								.map((w) => ({ w, f: forecastFor(burnFor(burnMap, pid, p, w.label), w, nowMs / 1000) }))
 								.filter((x) => x.f)
 						: [];
@@ -5532,9 +5645,10 @@ function QuotaCard({ close }) {
 								? jsx("span", { "data-card-unavailable": "", style: { ...UI.meta, overflowWrap: "anywhere" }, children: t("unavailable", p.unavailable_reason) })
 								: null,
 							windows.length
-								? jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(116px, 1fr))", gap: "6px 12px" }, children: windows.map((w, j) => jsx(QuotaCardWindow, { w, nowMs }, `${w.label}-${j}`)) })
+								? jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(116px, 1fr))", gap: "6px 12px" }, children: windows.map((w, j) => jsx(QuotaCardWindow, { w, nowMs, forecastOn }, `${w.label}-${j}`)) })
 								: null,
-							balances.length ? jsx("span", { style: UI.meta, children: balances.map((b) => balanceText(b)).join(" · ") }) : null,
+							balances.length ? jsx("span", { style: UI.meta, children: balances.map((b) => providerBalanceText(pid, b)).join(" · ") }) : null,
+							local ? jsx("span", { style: UI.meta, children: `${localRequestsLine(local)} · remaining quota unknown` }) : null,
 							...forecasts.map(({ w, f }, j) =>
 								jsxs("div", {
 									"data-card-forecast": w.label,

@@ -14,6 +14,7 @@ export const PROVIDER_NAMES = {
   anthropic: 'Anthropic', 'openai-codex': 'OpenAI Codex', nous: 'Nous Portal',
   openrouter: 'OpenRouter', deepseek: 'DeepSeek', experientiallabs: 'Experiential Labs',
   gemini: 'Google Gemini', kimi: 'Kimi / Moonshot', grok: 'xAI Grok',
+  groq: 'Groq', nvidia: 'NVIDIA',
   'opencode-go': 'OpenCode Go', copilot: 'Copilot', zai: 'Z.ai',
   commandcode: 'CommandCode', cursor: 'Cursor', antigravity: 'Antigravity',
   minimax: 'MiniMax', ollama: 'Ollama',

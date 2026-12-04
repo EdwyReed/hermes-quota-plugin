@@ -366,6 +366,17 @@ def _render_quota(provider_filter: Optional[str]) -> str:
         else:
             head = f"**{title}**"
         body = [head]
+        local = rec.get("local_requests")
+        if isinstance(local, dict):
+            local = {key: ("?" if value is None and key not in ("last_retry_after", "coverage_start") else value) for key, value in local.items()}
+            body.append(f"  · {local.get('rolling_60s', '?')} attempts / rolling 60s · {local.get('utc_day', '?')} / UTC day (local ledger)")
+            body.append(f"  · Coverage: {local.get('coverage')} · collector enabled here: {local.get('enabled')} · remaining quota unknown")
+            body.append(f"  · {local.get('coverage_note', 'Continuous coverage unknown')}")
+            body.append(f"  · HTTP 429: {local.get('rate_limited', 0)} · HTTP errors: {local.get('http_errors', 0)} · transport errors: {local.get('transport_errors', 0)} · in-flight/unknown: {local.get('inflight_or_unknown', 0)}")
+            body.append(f"  · Response body complete: {local.get('body_complete', 0)} · closed early: {local.get('closed_early', 0)} · body errors: {local.get('body_errors', 0)} (not inference-completion proof)")
+            body.append(f"  · Received Retry-After (last): {local.get('last_retry_after') or 'none'} · coverage start: {local.get('coverage_start')}")
+            for model, count in sorted((local.get('per_model') or {}).items()):
+                body.append(f"  · {model}: {count} attempts / UTC day")
         for window in windows:
             label = str(window.get("label") or "window")
             remaining = _remaining(window.get("used_percent"))
@@ -447,6 +458,8 @@ def _render_quota_json() -> str:
         "codex_special_reset": normalize_special_reset(
             cache.get("codex_special_reset")),
     }
+    from .grok_refresh import state as grok_state
+    out["grok_refresh"] = grok_state(cache, float("inf"))
     out.update(_plugin_stamp())
     return json.dumps(out, indent=2, sort_keys=True)
 
@@ -505,7 +518,9 @@ def setup_argparse(subparser):
         action="store_true",
         help="Never refresh: emit the cache as-is (desktop widget poll path)",
     )
-    subs.add_parser("refresh", help="Force a re-fetch of all providers")
+    refresh_p = subs.add_parser("refresh", help="Force a re-fetch (optionally Grok only)")
+    refresh_p.add_argument("--provider", choices=["grok"], default=None)
+    refresh_p.add_argument("--max-age", type=int, default=None)
     prov = subs.add_parser("provider", help="Show quota for one provider")
     prov.add_argument("name", help="provider id, e.g. anthropic, grok, openai-codex")
     for provider_id in _PROVIDER_IDS:
@@ -585,7 +600,11 @@ def _handle_cli(args):
     if cmd == "monitor":
         return _handle_monitor(args)
     if cmd == "refresh":
-        refresh_quota_cache()
+        if getattr(args, "provider", None) == "grok":
+            from .grok_refresh import refresh as refresh_grok
+            refresh_grok(max_age=getattr(args, "max_age", None))
+        else:
+            refresh_quota_cache()
         print(_render_quota(None))
         return
     if cmd == "provider":

@@ -1153,90 +1153,9 @@ def _credit_line(access, attr, label) -> Optional[str]:
 
 
 def _fetch_nous_portal() -> QuotaResult:
-    try:
-        from hermes_cli.nous_account import get_nous_portal_account_info
+    from .nous import fetch_nous_quota
 
-        account = get_nous_portal_account_info()
-    except Exception:
-        return build_unavailable("nous", "fetcher-unavailable")
-    if account is None or not getattr(account, "logged_in", False):
-        return build_unavailable("nous", "not-logged-in")
-
-    access = getattr(account, "paid_service_access_info", None)
-    sub = getattr(account, "subscription", None)
-    paid = getattr(account, "paid_service_access", None)
-
-    windows: list[QuotaWindow] = []
-    details: list[str] = []
-
-    # Subscription gauge — only with a positive monthly denominator and a sane
-    # remaining value (remaining > cap means rollover across periods, where the
-    # monthly number stops being a meaningful denominator).
-    monthly = _finite_usd(getattr(sub, "monthly_credits", None)) if sub is not None else None
-    remaining = _finite_usd(getattr(sub, "credits_remaining", None)) if sub is not None else None
-    if monthly is not None and monthly > 0 and remaining is not None and remaining <= monthly:
-        used_pct = max(0.0, min(100.0, (monthly - remaining) / monthly * 100.0))
-        windows.append(QuotaWindow(label="Subscription", used_percent=round(used_pct, 2)))
-        details.append(f"${remaining:.2f} of ${monthly:.2f} subscription credits left")
-
-    if access is not None:
-        for attr, label in (
-            ("subscription_credits_remaining", "Subscription credits"),
-            ("purchased_credits_remaining", "Top-up credits"),
-            ("total_usable_credits", "Total usable"),
-        ):
-            line = _credit_line(access, attr, label)
-            if line is not None:
-                details.append(line)
-
-    if sub is not None:
-        rollover = _finite_usd(getattr(sub, "rollover_credits", None))
-        if rollover is not None and rollover > 0:
-            details.append(f"Rollover: ${rollover:.2f}")
-        period_end = getattr(sub, "current_period_end", None)
-        if period_end:
-            details.append(f"Renews: {period_end}")
-
-    plan = (getattr(sub, "plan", None) if sub is not None else None) or None
-
-    # Some paid Portal accounts expose spend and subscription rate limits in
-    # raw claims without a subscription object or credit cap. These are useful
-    # details, but spend is not a quota denominator and must not become a
-    # percentage window.
-    member_spend = _finite_usd(_nous_claim(account, "member_spend_usd"))
-    member_spend_cap = _finite_usd(_nous_claim(account, "member_spend_cap_usd"))
-    if member_spend is not None:
-        suffix = " (no cap reported)" if member_spend_cap is None else ""
-        details.append(f"Spend this period: ${member_spend:.2f}{suffix}")
-
-    tier = _finite_usd(_nous_claim(account, "subscription_tier"))
-    if plan is None and tier is not None and tier >= 0 and tier.is_integer():
-        plan = f"Tier {int(tier)}"
-
-    rate_limits = []
-    for claim, unit in (("rate_limit_rpm", "RPM"), ("rate_limit_tpm", "TPM"), ("rate_limit_rph", "RPH")):
-        formatted = _format_rate_limit(_nous_claim(account, claim))
-        if formatted is not None:
-            rate_limits.append(f"{formatted} {unit}")
-    if rate_limits:
-        details.append("Rate limits: " + " · ".join(rate_limits))
-
-    if not windows and not details:
-        if paid is False:
-            # Free tier: the portal exposes no credit/usage numbers at all
-            # (verified against a live free account). Show what IS true.
-            details.append("Free tier - free models only")
-            details.append("Rate ceiling: 50 RPM / 500k TPM (published)")
-            pool = _nous_tool_pool_labels(account)
-            if pool:
-                details.append("Tool pool: " + ", ".join(pool))
-            plan = plan or "Free"
-        else:
-            return build_unavailable("nous", "no-data")
-    elif paid is False:
-        details.append("Status: access depleted - top up to restore")
-
-    return QuotaResult(label="nous", windows=windows, plan=plan, details=details)
+    return fetch_nous_quota()
 
 
 _register("nous")(_fetch_nous_portal)

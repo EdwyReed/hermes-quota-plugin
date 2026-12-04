@@ -27,12 +27,25 @@ urlopen_no_redirect = urllib.request.build_opener(NoRedirectHandler()).open
 
 
 @dataclass
+class WindowEvidence:
+    """Optional tooltip-only provenance; never a synthetic percentage."""
+
+    source: str
+    unknown_reason: Optional[str] = None
+    numerator: Optional[str] = None
+    denominator: Optional[str] = None
+    denominator_kind: Optional[str] = None
+    window_seconds: Optional[str] = None
+
+
+@dataclass
 class QuotaWindow:
     """One billing window (session / weekly / monthly) for a provider."""
 
     label: str
     used_percent: Optional[float] = None  # provider-reported *used* fraction 0..100
     reset_at: Optional[str] = None  # ISO-8601 UTC timestamp
+    evidence: Optional[WindowEvidence] = None
 
     def remaining_pct(self) -> Optional[int]:
         if self.used_percent is None:
@@ -88,6 +101,33 @@ GENERATED_ACCOUNT_ID_PREFIX = "__invalid-"
 
 
 @dataclass
+class LocalRequests:
+    """Local transport-dispatch facts, NOT a provider quota or remaining limit."""
+    coverage: str
+    enabled: bool
+    timezone: str = "UTC"
+    remaining: Optional[int] = None
+    observed_at: Optional[float] = None
+    day_start: Optional[float] = None
+    coverage_start: Optional[float] = None
+    rolling_60s: Optional[int] = None
+    utc_day: Optional[int] = None
+    per_model: dict[str, int] = field(default_factory=dict)
+    statuses: dict[str, int] = field(default_factory=dict)
+    http_errors: Optional[int] = None
+    rate_limited: Optional[int] = None
+    transport_errors: Optional[int] = None
+    inflight_or_unknown: Optional[int] = None
+    body_complete: Optional[int] = None
+    closed_early: Optional[int] = None
+    body_errors: Optional[int] = None
+    last_retry_after: Optional[str] = None
+    sessions: list[dict] = field(default_factory=list)
+    session_count: int = 0
+    coverage_note: str = "Recorded dispatches only; continuous coverage unknown."
+
+
+@dataclass
 class QuotaResult:
     """Normalized quota for one provider, ready to cache."""
 
@@ -105,10 +145,12 @@ class QuotaResult:
     accounts: list[Union[QuotaAccount, QuotaResult]] = field(default_factory=list)
     # Explicit label for legacy single-account provider records (Codex).
     account_label: Optional[str] = None
+    local_requests: Optional[LocalRequests] = None
 
     def has_data(self) -> bool:
         return (
             bool(self.windows)
+            or self.local_requests is not None
             or bool(self.details)
             or bool(self.account_balances)
             or any(a.has_data() for a in self.accounts)

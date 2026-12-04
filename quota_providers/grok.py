@@ -451,6 +451,12 @@ def _grok_enabled() -> bool:
 
 
 def _fetch_grok_optin() -> Optional["QuotaResult"]:
+    # Hermes OAuth is independent of browser-cookie opt-in. Keep the existing
+    # 'grok' cache/UI key so saved visibility preferences and consumers survive.
+    from .xai_oauth import fetch_xai_oauth_quota
+    oauth = fetch_xai_oauth_quota()
+    if oauth is not None:
+        return oauth
     if not _grok_enabled():
         return build_unavailable("grok", "opt-in-disabled")
     return fetch_grok_quota()

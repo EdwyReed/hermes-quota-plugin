@@ -197,74 +197,46 @@ def _nous_account(**overrides):
 class NousPortalFetcherTests(unittest.TestCase):
     def _fetch_with(self, account):
         from quota_providers.builtin import _fetch_nous_portal
-
         fake_mod = types.ModuleType("hermes_cli.nous_account")
-        fake_mod.get_nous_portal_account_info = lambda *a, **k: account
+        fake_mod.get_nous_portal_account_info = mock.Mock(return_value=account)
         with mock.patch.dict(sys.modules, {"hermes_cli.nous_account": fake_mod}):
-            return _fetch_nous_portal()
+            result = _fetch_nous_portal()
+        fake_mod.get_nous_portal_account_info.assert_called_once_with(force_fresh=True)
+        return result
 
     def test_free_account_gets_honest_card(self):
-        acct = _nous_account(
-            tool_access=types.SimpleNamespace(
-                coverage={"firecrawl": True, "browser_use": True, "krea": False}
-            )
-        )
-        res = self._fetch_with(acct)
-        self.assertIsNone(res.unavailable_reason)
-        self.assertEqual(res.plan, "Free")
-        self.assertEqual(res.windows, [])
-        joined = "\n".join(res.details)
-        self.assertIn("Free tier", joined)
-        self.assertIn("browser-use, firecrawl", joined)
+        res = self._fetch_with(_nous_account(source="account_api", fresh=True))
+        self.assertEqual([w.label for w in res.windows], ["Money", "Free quota"])
+        self.assertTrue(all(w.used_percent is None for w in res.windows))
+        self.assertEqual(res.details, [])
 
     def test_paid_subscription_builds_percent_window(self):
-        acct = _nous_account(
-            paid_service_access=True,
-            subscription=types.SimpleNamespace(
-                monthly_credits=110.0,
-                credits_remaining=88.42,
-                rollover_credits=0,
-                current_period_end="2026-09-01",
-                plan="Super",
-            ),
-        )
+        acct = _nous_account(source="account_api", fresh=True,
+            paid_service_access_info=types.SimpleNamespace(total_usable_credits=88.42,
+                subscription_credits_remaining=88.42, purchased_credits_remaining=0),
+            subscription=types.SimpleNamespace(monthly_credits=110, credits_remaining=88.42,
+                rollover_credits=0, current_period_end="2026-09-01", plan="Super"))
         res = self._fetch_with(acct)
-        self.assertIsNone(res.unavailable_reason)
         self.assertEqual(res.plan, "Super")
-        self.assertEqual(len(res.windows), 1)
-        w = res.windows[0]
-        self.assertEqual(w.label, "Subscription")
-        self.assertAlmostEqual(w.used_percent, (110.0 - 88.42) / 110.0 * 100.0, places=2)
-        self.assertTrue(any("$88.42 of $110.00" in d for d in res.details))
+        self.assertEqual(len(res.windows), 2)
+        self.assertAlmostEqual(res.windows[0].used_percent, (110-88.42)/110*100)
+        self.assertIsNone(res.windows[1].used_percent)
 
-    def test_paid_spend_without_credit_cap_gets_details(self):
-        acct = _nous_account(
-            paid_service_access=True,
-            raw_claims={
-                "member_spend_usd": "21.77",
-                "member_spend_cap_usd": None,
-                "subscription_tier": 2,
-                "rate_limit_rpm": 400,
-                "rate_limit_tpm": 4_000_000,
-                "rate_limit_rph": 16_800,
-            },
-        )
+    def test_paid_spend_without_credit_cap_is_unknown(self):
+        acct = _nous_account(source="account_api", fresh=True,
+            raw_claims={"member_spend_usd":"21.77", "rate_limit_rpm":400})
         res = self._fetch_with(acct)
-        self.assertIsNone(res.unavailable_reason)
-        self.assertEqual(res.plan, "Tier 2")
-        self.assertEqual(res.windows, [])
-        joined = "\n".join(res.details)
-        self.assertIn("Spend this period: $21.77 (no cap reported)", joined)
-        self.assertIn("Rate limits: 400 RPM · 4M TPM · 16.8k RPH", joined)
+        self.assertTrue(all(w.used_percent is None for w in res.windows))
 
-    def test_not_logged_in_is_unavailable(self):
+    def test_not_logged_in_keeps_two_unknown_tracks(self):
         res = self._fetch_with(_nous_account(logged_in=False))
-        self.assertEqual(res.unavailable_reason, "not-logged-in")
+        self.assertEqual(len(res.windows), 2)
+        self.assertTrue(all(w.evidence.unknown_reason == "Not logged in" for w in res.windows))
 
     def test_fetcher_never_raises(self):
-        # account object missing every attribute must degrade, not crash
         res = self._fetch_with(object())
-        self.assertIsNotNone(res.unavailable_reason)
+        self.assertEqual(len(res.windows), 2)
+        self.assertTrue(all(w.used_percent is None for w in res.windows))
 
 
 # -- Gemini -------------------------------------------------------------------
@@ -617,9 +589,10 @@ class GrokRestTests(unittest.TestCase):
         self.assertEqual(res.details, [])
 
     def test_optin_disabled_by_default(self):
-        from quota_providers import grok
+        from quota_providers import grok, xai_oauth
 
-        with mock.patch.object(grok, "_grok_enabled", return_value=False):
+        # No OAuth grant: browser-cookie access still requires explicit opt-in.
+        with mock.patch.object(xai_oauth, "fetch_xai_oauth_quota", return_value=None), mock.patch.object(grok, "_grok_enabled", return_value=False):
             res = grok._fetch_grok_optin()
         self.assertEqual(res.unavailable_reason, "opt-in-disabled")
 

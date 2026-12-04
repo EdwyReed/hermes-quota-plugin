@@ -1,17 +1,11 @@
-"""OpenRouter per-local-credential quota and ONE explicitly scoped wallet.
+"""OpenRouter FREE daily requests from read-only /api/v1/key.
 
-GET /api/v1/key: {"data": {"limit": number|null, "limit_remaining": number,
-"usage": number, "usage_daily": number, "usage_weekly": number,
-"usage_monthly": number, "limit_reset": string|null}}.
-GET /api/v1/credits: {"data": {"total_credits": number, "total_usage": number}}.
-
-/key cannot establish account identity; equal balances cannot establish it
-either. Never sum wallets or query management /keys to inventory an account.
-All credential/HTTP helpers are provider-local to avoid coupling other fetchers.
+Only validated upstream counters are displayed. Credential counters stay
+separate: /key does not establish account identity. No billing endpoints.
 """
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from datetime import datetime, timedelta, timezone
 import json
 import queue
 import threading
@@ -115,20 +109,24 @@ def _get_json(url, secret):
         return None, "fetch-error"
 
 
-def _amount(value):
-    """Finite bounded decimal; do not coerce booleans or extreme exponents."""
-    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
-        return None
-    text = str(value)
-    if len(text) > 64:
-        return None
-    try:
-        number = Decimal(text)
-        if not number.is_finite() or number.copy_abs() > Decimal("1e15") or (number and number.adjusted() < -15):
-            return None
-        return number
-    except (InvalidOperation, ValueError):
-        return None
+def _free_requests(label, data):
+    """Use complete, consistent JSON integer counters only; never infer counts."""
+    counter = data.get("free_model_daily_requests")
+    if counter is None:
+        return [], f"{label}: counter not reported"
+    if not isinstance(counter, dict):
+        return [], f"{label}: invalid counter"
+    used, limit, remaining = (counter.get(k) for k in ("used", "limit", "remaining"))
+    if (any(type(v) is not int or not 0 <= v <= 10**12 for v in (used, limit, remaining))
+            or remaining != max(0, limit - used)):
+        return [], f"{label}: invalid counter"
+    # Next UTC midnight is documented policy, not a rolling 24-hour estimate.
+    reset = (datetime.now(timezone.utc) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return [QuotaWindow(
+        label=f"{label} · {remaining} / {limit} left",
+        used_percent=min(100.0, used / limit * 100) if limit > 0 else None,
+        reset_at=reset.isoformat(),
+    )], None
 
 
 def _key_result(label, secret):
@@ -138,51 +136,11 @@ def _key_result(label, secret):
             return [], [f"{label}: unavailable ({error})"]
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
-            return [], [f"{label}: unavailable (parse-pending)"]
-        details, windows = [], []
-        limit, left = _amount(data.get("limit")), _amount(data.get("limit_remaining"))
-        if limit is not None and limit >= 0:
-            text = f"{label}: key cap USD {limit:.2f}"
-            if left is not None:
-                text += f"; remaining USD {left:.2f}"
-                if left <= 0:
-                    text += " (key cap exhausted; account wallet is separate)"
-                if limit > 0 and 0 <= left <= limit:
-                    windows.append(QuotaWindow(
-                        label=f"{label} quota", used_percent=float((limit - left) / limit * 100),
-                    ))
-            reset = data.get("limit_reset")
-            if reset in ("daily", "weekly", "monthly"):
-                text += f"; resets {reset}"
-            details.append(text)
-        elif "limit" in data and data["limit"] is None:
-            details.append(f"{label}: no key-specific cap (account wallet still applies)")
-        for field, name in (("usage", "total"), ("usage_daily", "today UTC"),
-                            ("usage_weekly", "this week UTC"), ("usage_monthly", "this month UTC")):
-            value = _amount(data.get(field))
-            if value is not None:
-                details.append(f"{label}: usage {name} USD {value:.4f}")
-        if not details:
-            details.append(f"{label}: unavailable (parse-pending)")
-        return windows, details
+            return [], [f"{label}: invalid response"]
+        windows, error = _free_requests(label, data)
+        return windows, [error] if error else []
     except Exception:
         return [], [f"{label}: unavailable (fetch-error)"]
-
-
-def _wallet_result(label, secret):
-    try:
-        payload, error = _get_json(f"{_BASE_URL}/credits", secret)
-        data = payload.get("data") if isinstance(payload, dict) else None
-        total = _amount(data.get("total_credits")) if isinstance(data, dict) else None
-        used = _amount(data.get("total_usage")) if isinstance(data, dict) else None
-        if error or total is None or used is None:
-            return False, f"Account credits unavailable via {label} ({error or 'parse-pending'})"
-        return True, (
-            f"Account wallet via {label}: USD {total - used:.2f} remaining "
-            "(shared account credits, shown once; not summed across keys)"
-        )
-    except Exception:
-        return False, f"Account credits unavailable via {label} (fetch-error)"
 
 
 @register("openrouter")
@@ -191,39 +149,30 @@ def fetch_openrouter_quota() -> QuotaResult:
         credentials = _resolve_credentials()
         if not credentials:
             return build_unavailable("openrouter", "no-credentials")
-        details = [
-            f"Locally configured credentials: {len(credentials)} (deduplicated); not an inventory of all account keys",
-            "Management API key listing not queried; credentials from Hermes native auth and saved pool only",
-        ]
         completed = queue.Queue()
         deadline = time.monotonic() + _FETCH_BUDGET_S
 
-        def worker(index, fetcher, label, secret):
-            completed.put((index, fetcher(label, secret)))
+        def worker(index, label, secret):
+            completed.put((index, _key_result(label, secret)))
 
-        # Key failures and wallet failures are independent, including a hung
-        # wallet. Daemon workers never mutate returned results or the cache.
-        for index, (label, secret) in enumerate(credentials):
-            threading.Thread(target=worker, args=(index, _key_result, label, secret), daemon=True).start()
-        primary_label, primary_secret = credentials[0]
-        threading.Thread(target=worker, args=(-1, _wallet_result, primary_label, primary_secret), daemon=True).start()
+        # Independent reads under one deadline. No wallet requests, pool writes
+        # or account-level aggregation. Generated ordinals reveal no identity.
+        labels = ["FREE" if len(credentials) == 1 else f"FREE {i + 1}" for i in range(len(credentials))]
+        for index, (_, secret) in enumerate(credentials):
+            threading.Thread(target=worker, args=(index, labels[index], secret), daemon=True).start()
         results = {}
-        while len(results) < len(credentials) + 1:
+        while len(results) < len(credentials):
             try:
                 index, result = completed.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty:
                 break
             results[index] = result
-        has_data, wallet = results.get(-1, (False, f"Account credits unavailable via {primary_label} (timeout)"))
-        details.append(wallet)
-        details.append("Account membership of other keys is unverified; wallet is not a total across accounts")
-        windows = []
-        for index, (label, _) in enumerate(credentials):
+        windows, details = [], []
+        for index, label in enumerate(labels):
             ws, ds = results.get(index, ([], [f"{label}: unavailable (timeout)"]))
-            has_data = has_data or bool(ws) or any(not d.startswith(f"{label}: unavailable (") for d in ds)
             windows.extend(ws)
             details.extend(ds)
         return QuotaResult(label="openrouter", windows=windows, details=details,
-                           unavailable_reason=None if has_data else "no-data")
+                           unavailable_reason=None if windows else "no-data")
     except Exception:
         return build_unavailable("openrouter", "fetch-error")

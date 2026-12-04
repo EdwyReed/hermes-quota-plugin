@@ -5,11 +5,11 @@
 | `anthropic` | Anthropic OAuth usage API | One bounded read maps session/weekly windows, model-scoped weekly limits such as **Fable week**, and extra usage. Additional Claude logins can be shown side by side — see [Claude accounts](claude-accounts.md) |
 | `openai-codex` | local OAuth | Also parses `additional_rate_limits` to surface **per-model Spark limits** (`5.3 Codex Spark · 5h`, `· Weekly`) that stay hidden elsewhere |
 | `copilot` | local OAuth | Plan badge + windows |
-| `nous` | Nous Portal | Works on free accounts |
+| `nous` | Nous Portal `/api/oauth/account` | Works on free accounts. Credit balance (absolute USD) plus the plan's own usage-window allowances (`usage_window.gauges`: Today / This week / This month, `top_tier` as Large models) with provider-reported resets; a paused renewal or auto top-up state is shown in details. Without a usage window the card keeps its balance + free-quota rows |
 | `gemini` | local CLI / OAuth | Detects the tier via `loadCodeAssist` |
 | `antigravity` | Reads `gemini:antigravity` from Windows Credential Manager; the `gemini` / `antigravity` item from macOS Keychain; or `~/.gemini/antigravity-cli/antigravity-oauth-token` on Linux | **Opt-in, disabled by default.** Google AI Pro pools — Gemini and Claude/GPT each with a 5-hour and a weekly window; plan from `loadCodeAssist` (`paidTier` wins over `currentTier`). When enabled, refreshes with Antigravity's installed-app OAuth client identity and impersonates its `User-Agent: antigravity/2.8.0 windows/amd64`. Credential stores are read-only. |
 | `kimi` | Hermes `kimi-coding` auth (dotenv/pool) or `~/kimi_session.json` | Session (5h), Monthly, and rate windows from `api.kimi.com/coding/v1/usages` |
-| `openrouter` | Hermes native API key + saved credential pool | Per-key caps/usage and one explicitly scoped account wallet; see below |
+| `openrouter` | Hermes native API key + saved credential pool | FREE daily request counts, progress and reset; see below |
 | `deepseek` | Native DeepSeek API key | Account balances in USD/CNY and API-call availability, no fabricated percentage |
 | `opencode-go` | API key | See the OpenCode note below |
 | `zai` | Z.ai API key | GLM Coding Plan Session, Weekly and web-tools windows |
@@ -17,10 +17,48 @@
 | `cursor` | `cursor-agent` login (macOS keychain or `auth.json`) | Read-only credential use; Included and API billing-cycle percents; personal on-demand cap as a window, personal/team pools as details. If the session expires, run `cursor-agent login`; the plugin never exchanges refresh tokens or writes to Cursor's credential store. |
 | `minimax` | Subscription Key **or** OAuth (`minimax-oauth`) | Token Plan 5h + Weekly windows per model; pay-as-you-go keys show `no-subscription`. Subscription Keys from both MiniMax platforms work: the CN hosts (`minimaxi.com`) are tried after the international ones when a host rejects the key as "invalid api key". The `video` model bucket is **opt-in** (default off — low tiers don't include video, so the entry reports a meaningless 100%). Enable with `hermes config set plugins.entries.quota.settings.minimaxVideoEnabled true` or `HERMES_QUOTA_MINIMAX_VIDEO_ENABLED=1`. |
 | `ollama` | `OLLAMA_API_KEY` (`sk-…`, from ollama.com/settings) | Ollama Cloud, from `GET /api/balance` (included allowance + balance, the reset period, purchased credit) and `GET /api/usage?range=30d` (spend, requests, tokens); `POST /api/me` supplies the plan label. The **Included credits** bar is the share drawn from the plan allowance, and the reset is the provider's own `period.until`. **Account balance** is the purchased wallet, which is separate money. See below. |
-| `grok` | Hermes `xai-oauth` bearer, then browser cookies | **Opt-in**, disabled by default. Reuses the Hermes xAI OAuth access token for the billing endpoint when present, then falls back to `grok_session.json`, Firefox, and Chromium-family cookies. Windows DPAPI/AES-GCM cookie decryption is supported; the xAI API exposes no plan or account name, so the card shows neither. |
+| `grok` | Saved Hermes `xai-oauth` accounts | Independent billing windows per account. The existing browser fallback is opt-in and is not used after an OAuth billing failure. |
 
 Each fetcher is **fail-open**: a broken provider shows `unavailable (<reason>)`
 and never blocks the rest.
+
+### Burn-rate forecasts
+
+Providers report a snapshot, not a trend. Every cache refresh also appends one
+reading per numeric window to `~/.hermes/quota_history.json` (30-day cap), and
+once at least two readings of the same window epoch exist each gauge carries a
+small inline marker — `→ N%` on the bar row — showing how much is expected to be
+**left** when the period resets (`100 − projected used`), plus the burn pace in
+parentheses: `(2.7%/h)` for windows ending within ~1.5 days, `(3.6%/d)` for
+weekly/monthly ones. The pace is local — the slope across readings from the last
+minute (the projection itself still uses the recent-window average). The marker
+sits next to the current remaining value on every provider's bars, not just
+Nous. No paragraphs, confidence labels or sample counts in the UI; the number in
+the tooltip stays a one-liner.
+
+Guards, because this is an estimate and must read as one:
+
+* fewer than two samples → no marker at all; the minimum span is 30 min, but a
+  dense series (6+ readings) qualifies from 10 min, so a window whose epoch just
+  rolled over can show its marker immediately;
+* reset timestamps are matched with a tolerance (5 min floor, proportional to
+  the horizon up to 12 h), because providers often report the reset as
+  "now + remaining seconds" and an exact match would shatter one epoch into
+  singletons — last week's epoch still stays excluded;
+* the rate is fitted over the **recent** part of the epoch, not averaged from the
+  reset: a linear fit over the last W hours, where W follows the horizon (about
+  an eighth of it, clamped to 3–24 h). A day tracks its last few hours, a week
+  its last day or so, a month roughly its last day — so a change in pace shows
+  up quickly instead of being diluted by the whole epoch. Two readings always
+  give their plain delta, and a correction mid-epoch does not become a rate
+  change;
+* long horizons are damped rather than withheld or stretched: the tempo extends
+  at most 8× beyond the observed span (24 h floor), so a twelve-minute burst
+  cannot be multiplied across a month. As history accumulates the projection
+  reaches the real reset; a runaway pace still reads as "превысит".
+
+No history file yet means the plain provider gauges only — the first markers
+appear after the plugin has watched a window for a while.
 
 ### Ollama
 
@@ -117,35 +155,29 @@ Requests have a timeout, bounded response size, and no redirects; error details
 and credentials are never written into the display cache.
 ### OpenRouter
 
-Reads `GET https://openrouter.ai/api/v1/key` separately for each distinct locally
-configured credential, using Hermes' native OpenRouter resolution plus its saved
-credential pool. Duplicate secrets are queried once even if their saved labels
-differ. Native resolution is pinned to the canonical OpenRouter endpoint to
-avoid selecting, rotating or seeding the runtime pool. Environment-backed saved
-rows are resolved through Hermes' profile-aware credential lookup. This is not
-an inventory of all keys on an OpenRouter account: the management `/keys`
-endpoint is never queried, and no management key is required.
+Reads only `GET https://openrouter.ai/api/v1/key` with native Hermes credentials
+and its saved pool. Resolution is read-only, pinned to the canonical endpoint;
+secrets are deduplicated privately, never selected, rotated or persisted.
+No `/credits`, management endpoints or inference requests are made.
 
-Each key has a generated label such as `Key 1 (native)` or `Key 2 (saved)`.
-Saved/vendor labels, key suffixes, hashes, account IDs and emails are never
-included in display data. The ordinal follows discovery order, not a stable
-account identity or the runtime pool's current selection.
+The card shows **FREE · remaining / limit left**, remaining progress
+and the next UTC-midnight reset in clean and dense modes. The status-bar chip
+shows remaining percent; its tooltip includes counts and reset. The CLI uses the
+same window. Successful records contain no explanatory detail lines, spending,
+wallet, key source or static policy. Only essential failure lines remain.
 
-- Key-specific spending cap, remaining allowance and daily/weekly/monthly usage
-  are shown when supplied by the API. A percentage requires a positive cap and
-  remaining allowance within that cap. An uncapped key does not mean unlimited
-  account credit; an exhausted key cap does not mean an empty account wallet.
-- `/credits` is queried **once**, through the native credential (or the first
-  resolved saved credential if native resolution is unavailable). The displayed
-  wallet belongs to that credential's account. Other keys' account membership is
-  **unverified**: wallets are never summed, duplicated or inferred from equal
-  balances. The wallet is not a total across accounts.
-- Key and wallet requests run independently under one 10-second deadline. One
-  failed or timed-out key does not hide successful keys or the wallet. If every
-  request fails, the provider is unavailable rather than reporting false data.
-- The Desktop pane retains these details in **both clean and dense modes**, so
-  wallet scope, uncapped keys and per-key failures remain visible. They are also
-  present in `hermes quota status --json`.
+Counts require complete, consistent non-negative JSON integers in
+`data.free_model_daily_requests.{used,limit,remaining}`. Missing/corrupt counters
+remain unavailable; no tier, USD field or policy table supplies a replacement.
+A zero ceiling preserves exact counts and reset without inventing a percentage.
+Multiple credentials appear as FREE 1, FREE 2, etc., never summed: the endpoint
+does not establish account identity. Reads share a bounded 10-second deadline.
+Keys, account identifiers, hashes and raw responses never enter display data.
+
+The reset boundary follows the documented UTC-day policy, not an upstream
+`reset_at` field. The API does not provide a live per-minute counter here.
+Documentation: https://openrouter.ai/docs/api/reference/limits and
+https://openrouter.ai/docs/api/api-reference/api-keys/get-current-key
 
 ### CommandCode
 
@@ -183,21 +215,30 @@ or User-Agent, so the fetcher retries before reporting the provider unavailable.
 
 With one key, the windows are labelled plainly (`5-hour`, `Weekly`, `Monthly`). With several keys, each window carries its slot as `key N` so the rows stay distinguishable; environment variables are not treated as account identities.
 
-### Grok (opt-in)
 
-Grok is **disabled by default**. When enabled, the provider first reuses the
-Hermes `xai-oauth` access token as a Bearer token against the Grok billing
-endpoint. The token is read-only and is never written or refreshed by this
-plugin. If Hermes xAI OAuth is unavailable, or the billing request rejects the
-Bearer credential with an authentication error, the provider keeps the
-existing cookie fallback chain:
+### Grok (Hermes xai-oauth; browser fallback is opt-in)
+
+Grok first uses the existing Hermes `xai-oauth` grant through the core's
+profile/root/credential-pool resolver. It reads subscription billing with
+`GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, independently
+of the browser-cookie switch. The cache/UI key remains `grok` (not `groq`).
+No inference request, OAuth refresh, token copy or model change is performed.
+A 401 reports `auth-failed`; normal Hermes authentication owns token refresh.
+An OAuth billing failure does not fall through to a different browser account.
+The server's weekly/monthly window and reset are retained; absent percentages
+remain unknown, never an invented zero or a percentage of prepaid balance.
+
+Only when no Hermes OAuth grant is available does the legacy browser path
+apply. Browser-cookie access is **disabled by default**:
 
 ```bash
 hermes config set plugins.entries.quota.settings.grokEnabled true
 hermes quota refresh
 ```
 
-Credential sources, in order:
+When no OAuth grant is available and browser opt-in is off, Grok reports
+`opt-in-disabled`: no cookies are read, no files written.
+The inherited opt-in collector tries these sources in order:
 
 1. Hermes `xai-oauth` Bearer token
 2. `~/grok_session.json` if you created one yourself

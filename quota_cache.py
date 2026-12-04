@@ -49,9 +49,9 @@ from __future__ import annotations
 import json
 import logging
 import os
-import tempfile
 import threading
 import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -111,7 +111,7 @@ def local_tz():
         return timezone.utc
 
 
-def read_quota_cache() -> dict[str, Any]:
+def _read_quota_cache() -> dict[str, Any]:
     """Return the parsed quota cache, or an empty shell if missing/unreadable."""
     try:
         with open(_cache_path(), "r", encoding="utf-8") as fh:
@@ -123,6 +123,32 @@ def read_quota_cache() -> dict[str, Any]:
     except Exception:
         logger.debug("quota_cache ▸ read failed (degrade to empty)", exc_info=True)
     return {"fetched_at": None, "providers": {}}
+
+
+def read_quota_cache() -> dict[str, Any]:
+    return _with_forecasts(_with_local_requests(_read_quota_cache()))
+
+
+def _with_local_requests(data):
+    # Rolling counters must be sampled at read time, not the remote quota sweep.
+    # No refresh/network/credentials; preserve remote providers and their age.
+    from .quota_providers.nvidia import fetch_nvidia
+    data["providers"]["nvidia"] = _result_to_record(fetch_nvidia())
+    # Configuration-only Groq card also exists before any remote cache sweep.
+    from .quota_providers.groq import fetch_groq
+    data["providers"]["groq"] = _result_to_record(fetch_groq())
+    return data
+
+
+def _with_forecasts(data):
+    # Burn-rate projections come from our own reading history; no history yet
+    # means the cache stays exactly as before (never an invented trend).
+    try:
+        from .quota_history import attach_forecasts
+        return attach_forecasts(data)
+    except Exception:
+        logger.debug("quota_cache ▸ forecast annotation failed", exc_info=True)
+        return data
 
 
 def quota_cache_age_seconds() -> Optional[float]:
@@ -156,6 +182,13 @@ def iter_account_records(providers):
             yield name, record
 
 
+def _window_to_record(window) -> dict[str, Any]:
+    record = {"label": window.label, "used_percent": window.used_percent, "reset_at": window.reset_at}
+    if getattr(window, "evidence", None) is not None:
+        record["evidence"] = asdict(window.evidence)
+    return record
+
+
 def _result_to_record(res: QuotaResult) -> dict[str, Any]:
     record: dict[str, Any] = {
         "label": res.label,
@@ -169,12 +202,14 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
         ],
         "api_calls_available": res.api_calls_available,
         "windows": [
-            {"label": w.label, "used_percent": w.used_percent, "reset_at": w.reset_at}
+            _window_to_record(w)
             for w in res.windows
         ],
     }
     if res.account_label:
         record["account_label"] = res.account_label
+    if res.local_requests is not None:
+        record["local_requests"] = asdict(res.local_requests)
     if res.accounts:
         record["accounts"] = [
             ({
@@ -184,7 +219,7 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
                 "unavailable_reason": account.unavailable_reason,
                 "details": list(account.details or []),
                 "windows": [
-                    {"label": w.label, "used_percent": w.used_percent, "reset_at": w.reset_at}
+                    _window_to_record(w)
                     for w in account.windows
                 ],
             } if isinstance(account, QuotaAccount) else _result_to_record(account))
@@ -363,9 +398,13 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
     leaves an ``unavailable_reason`` record rather than aborting the sweep.
     Returns the cache dict that was written.
     """
+    from .grok_refresh import stamp as stamp_grok, write_full
     budget_s = REFRESH_BUDGET_S if budget is None else max(0.0, float(budget))
-    previous_special = read_quota_cache().get("codex_special_reset")
+    previous_special = _read_quota_cache().get("codex_special_reset")
     items = list(PROVIDER_FETCHERS.items())
+    grok_snapshot = {"providers": {}}
+    if any(pid == "grok" for pid, _ in items):
+        stamp_grok(grok_snapshot)
     results: dict[str, Any] = {}
     lock = threading.Lock()
     deadline = time.monotonic() + budget_s
@@ -438,7 +477,7 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
         # previous record forward, marked so the display never presents it as
         # current.
         swept = {provider_id for provider_id, _fetcher in items}
-        previous_providers = read_quota_cache().get("providers") or {}
+        previous_providers = _read_quota_cache().get("providers") or {}
         orphans = [key for key in previous_providers
                    if str(key).split(":", 1)[0] not in swept]
         for key in orphans:
@@ -476,33 +515,18 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
         "timezone": timezone_name(),
     }
 
+    if "grok_refresh" in grok_snapshot and "grok" in results:
+        cache["grok_refresh"] = grok_snapshot["grok_refresh"]
+        for key, row in providers.items():
+            if key == "grok" or key.startswith("grok:"):
+                row["fetched_at"] = cache["grok_refresh"]["fetched_at"]
     try:
         with _CACHE_LOCK:
-            # A sibling process may have written a newer announcement success
-            # while this sweep ran; its entry is authoritative.
-            on_disk = read_quota_cache().get("codex_special_reset")
-            cache["codex_special_reset"] = _prefer_newer_special(on_disk, special)
-            path = _cache_path()
-            fd, tmp = tempfile.mkstemp(
-                prefix="." + os.path.basename(path) + ".", suffix=".tmp",
-                dir=os.path.dirname(os.path.abspath(path)))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(cache, fh, indent=2, sort_keys=True)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp, path)
-                tmp = None
-            finally:
-                if tmp is not None:
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass
+            if write_full(cache):
+                _record_history(cache)
     except Exception:
         logger.debug("quota_cache ▸ write failed", exc_info=True)
 
-    _record_history(cache)
     return cache
 
 

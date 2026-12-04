@@ -18,6 +18,7 @@ from .base import AccountBalance, QuotaAccount, QuotaResult, QuotaWindow, build_
 from .registry import PROVIDER_FETCHERS, register, get_fetcher
 
 from . import grok  # noqa: F401
+from . import groq  # noqa: F401
 from . import antigravity  # noqa: F401
 from . import builtin  # noqa: F401
 from . import openrouter  # noqa: F401
@@ -32,6 +33,7 @@ from . import deepseek  # noqa: F401
 from . import experientiallabs  # noqa: F401
 from . import minimax  # noqa: F401
 from . import ollama  # noqa: F401
+from . import nvidia  # noqa: F401
 
 __all__ = [
     "PROVIDER_FETCHERS",
