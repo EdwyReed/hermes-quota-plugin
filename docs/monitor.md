@@ -65,6 +65,13 @@ independently; inspect `errors` and `timings_ms` instead of interpreting missing
 data as zero activity. Recommendations are advisory and do not switch models.
 `set-budget`, `set-priority` and `set-strategy` are unavailable in this release.
 
+The CLI snapshot is a compact Desktop payload capped at 42,000 UTF-8 bytes,
+including the newline, to fit the gateway's `cli.exec` response. On busy profiles
+`truncated` reports how many list items were omitted by section; original board
+and session counts and usage totals are kept. Pass `--no-record` to `snapshot`,
+`history` or `recommend` to inspect data without taking new samples or writing
+the monitor's derived cache.
+
 ## Storage and estimates
 
 The monitor records its own history and sampling data in the active profile's

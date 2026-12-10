@@ -56,7 +56,7 @@ const ID = "quota";
 // gateway, so the two halves can really be different builds. `tests/test_widget_version.py`
 // fails when they drift; a mismatch found at runtime is surfaced in the pane
 // instead of looking like a broken feature.
-const WIDGET_VERSION = "3.2.1";
+const WIDGET_VERSION = "3.2.2";
 
 // Module-level ctx handle (set in register). The data hook below needs it.
 let CTX = null;
@@ -3228,18 +3228,27 @@ function asMonitorPayload(value) {
 }
 
 async function fetchMonitor(scope, argv) {
-	let result;
+	let output;
 	try {
-		result = await quotaCli(scope, argv, MONITOR_TIMEOUT_MS);
+		const result = await quotaCli(scope, argv, MONITOR_TIMEOUT_MS);
+		output = String(result.output ?? "");
 	} catch (error) {
-		if (isMonitorUnsupportedError(error)) return { unsupported: true };
-		throw error;
+		output = String(error?.message ?? "");
+		if (output.length < 48_000 && !/"monitor_version"\s*:/.test(output)) {
+			if (isMonitorUnsupportedError(error)) return { unsupported: true };
+			throw error;
+		}
 	}
 	try {
-		return parseJsonOutput(result.output || "", "monitor_version");
-	} catch {
-		// Exit 0 without a monitor payload: an older build printing help.
-		return { unsupported: true };
+		return parseJsonOutput(output, "monitor_version");
+	} catch (error) {
+		const atLimit = output.length >= 48_000;
+		if (!atLimit && !/"monitor_version"\s*:/.test(output) && isMonitorUnsupportedError(output)) {
+			return { unsupported: true };
+		}
+		const responseError = new Error(atLimit ? "The gateway truncated the monitor JSON response." : "The gateway returned invalid monitor JSON.", { cause: error });
+		responseError.code = atLimit ? "monitor-output-truncated" : "monitor-output-invalid";
+		throw responseError;
 	}
 }
 
@@ -3977,6 +3986,7 @@ function Empty({ children }) {
 
 function MonitorNotice({ mon }) {
 	const t = useQT();
+	const wireError = ["monitor-output-truncated", "monitor-output-invalid"].includes(mon.error?.code) ? mon.error.message : null;
 	const text = !mon.enabled
 		? t("monitorOff")
 		: mon.enrollmentOff
@@ -3984,7 +3994,7 @@ function MonitorNotice({ mon }) {
 		: mon.unsupported
 			? t("monitorUnsupported")
 			: mon.isError
-				? t("monitorError")
+				? wireError || t("monitorError")
 				: t("loading");
 	return jsx("div", {
 		className: "rounded-lg border border-dashed px-3 py-2",
@@ -3997,7 +4007,9 @@ function MonitorNotice({ mon }) {
 function SectionError({ snapshot, section }) {
 	const t = useQT();
 	const err = asObject(snapshot && snapshot.errors)[section];
-	return err ? jsx(Empty, { children: t("sectionError", section) }) : null;
+	const omitted = asObject(snapshot?.truncated)[section];
+	return err ? jsx(Empty, { children: t("sectionError", section) }) : omitted > 0
+		? jsx(Empty, { children: t("moreDetails", omitted), "data-monitor-omitted": omitted }) : null;
 }
 
 function ViewStack({ name, children }) {
@@ -4263,9 +4275,10 @@ function HealthView({ mon }) {
 	const chains = asList(health.chains).filter(Boolean);
 	const speed = asList(health.speed).filter(Boolean);
 	const counts = { bad: 0, warn: 0, good: 0, muted: 0 };
-	for (const m of models) {
-		const tone = modelTone(m.status);
-		if (tone in counts) counts[tone] += 1;
+	const modelCounts = health.model_counts ? Object.entries(health.model_counts) : models.map((m) => [m.status, 1]);
+	for (const [status, count] of modelCounts) {
+		const tone = modelTone(status);
+		if (tone in counts) counts[tone] += count;
 	}
 	// Layout A: verdict strip, then models (the evidence), then accounts, chains, speed.
 	const modelsSection = jsx(Section, {
