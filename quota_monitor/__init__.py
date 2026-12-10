@@ -10,8 +10,8 @@ Entry points (each returns one JSON-able dict carrying ``monitor_version`` and `
   sign-in gaps); ``set_priority(...)`` / ``set_strategy(...)`` refuse in the trial.
 
 Every reader and store entry point checks enrollment first; while the monitor is OFF no
-file, sqlite database or process table is read or written. Account/budget writes, agent
-tools and shared-Kanban reads are unavailable. Costs are API-price estimates, never
+file, sqlite database or process table is read or written. Account/budget writes and agent
+tools remain unavailable. Kanban and account metadata require extra opt-in. Costs are API-price estimates, never
 billed amounts, and there is no month-end projection (``projection_available: false``).
 Network is never touched here (quota numbers come from the plugin's ``quota_cache.json``).
 See docs/monitor.md for the full contract.
@@ -67,10 +67,10 @@ def record_quota_history() -> int:
     return quotas.record_from_cache()
 
 
-def _health(homes: List[Any], items: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _health(homes: List[Any], items: List[Dict[str, Any]], *, record: bool = True) -> Dict[str, Any]:
     from . import health, live
     h = health.health(homes, items)
-    h["speed"] = live.model_speed_cached(homes)
+    h["speed"] = live.model_speed_cached(homes, record=record)
     return h
 
 
@@ -86,7 +86,8 @@ def snapshot(record_sample: bool = True) -> Dict[str, Any]:
     homes = profile_homes()
     root = hermes_root()
     now = time.time()
-    _run(errors, timings, "history_record", quotas.record_from_cache)
+    if record_sample:
+        _run(errors, timings, "history_record", quotas.record_from_cache)
     items = _run(errors, timings, "quota_items", quotas.items_from_cache, []) or []
 
     def _live() -> Dict[str, Any]:
@@ -106,7 +107,7 @@ def snapshot(record_sample: bool = True) -> Dict[str, Any]:
 
     out: Dict[str, Any] = {
         "live": _run(errors, timings, "live", _live),
-        "health": _run(errors, timings, "health", lambda: _health(homes, items)),
+        "health": _run(errors, timings, "health", lambda: _health(homes, items, record=record_sample)),
         "kanban": _run(errors, timings, "kanban", lambda: usage.kanban_glance(root, now)),
         "usage": _run(errors, timings, "usage", lambda: usage.usage_today_month(homes)),
         "top_sessions": _run(errors, timings, "top_sessions", _top),

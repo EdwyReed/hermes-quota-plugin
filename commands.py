@@ -534,6 +534,7 @@ def _setup_monitor_argparse(subs) -> None:
     mon = subs.add_parser("monitor", help="Agent Monitor views as JSON (live, health, usage, kanban, history)")
     msubs = mon.add_subparsers(dest="monitor_command")
     snap = msubs.add_parser("snapshot", help="Everything the widget shows in one poll")
+    snap.add_argument("--no-record", action="store_true", help="Read without recording quota history or samples")
     hist = msubs.add_parser("history", help="Quota history + burn rate")
     hist.add_argument("--days", type=int, default=1, help="Days of history (1-31, default 1)")
     rec = msubs.add_parser("recommend", help="Rank the models work can be routed to now")
@@ -569,7 +570,7 @@ def _handle_monitor(args) -> int:
     cmd = getattr(args, "monitor_command", None) or "snapshot"
     try:
         if cmd == "snapshot":
-            payload = qm.snapshot()
+            payload = qm.snapshot(record_sample=not getattr(args, "no_record", False))
         elif cmd == "history":
             payload = qm.history_payload(getattr(args, "days", 1) or 1)
         elif cmd == "recommend":

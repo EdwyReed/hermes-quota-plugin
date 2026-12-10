@@ -57,6 +57,8 @@ const input = JSON.parse(fs.readFileSync(fixture, "utf8"));
 const SUPPORT = [
 	"asList",
 	"asWindowList",
+	"quotaWindows",
+	"baseProviderId",
 	"asProvider",
 	"remainingPct",
 	"balanceFractionDigits",

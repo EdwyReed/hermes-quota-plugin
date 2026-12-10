@@ -167,7 +167,11 @@ class QuotaLayoutTests(unittest.TestCase):
     def test_json_payload_keeps_its_shape_for_the_widgets(self):
         cmd, _plugin = _modules()
         cache = self.cache({"anthropic": record("anthropic", [window()])})
-        with mock.patch.object(cmd, "read_quota_cache", return_value=cache), \
+        assert cmd.__package__
+        pkg = types.ModuleType(cmd.__package__)
+        pkg.__path__ = [str(ROOT)]
+        with mock.patch.dict(sys.modules, {cmd.__package__: pkg}), \
+                mock.patch.object(cmd, "read_quota_cache", return_value=cache), \
                 mock.patch.object(cmd, "quota_cache_age_seconds", return_value=7.0):
             payload = json.loads(cmd._render_quota_json())
         # `codex_special_reset` is the additive announcement channel the
@@ -176,7 +180,7 @@ class QuotaLayoutTests(unittest.TestCase):
             set(payload),
             {
                 "fetched_at", "providers", "age_s", "plugin_version", "installed_sha",
-                "codex_special_reset", "timezone",
+                "codex_special_reset", "timezone", "grok_refresh",
             },
         )
         self.assertEqual(payload["providers"], cache["providers"])

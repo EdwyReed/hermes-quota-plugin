@@ -95,10 +95,10 @@ class SnapshotTest(_Base):
                     "providers", "by_profile", "tokens", "activity", "sampling_since", "sample_every", "attention"):
             self.assertIn(key, live)
         self.assertEqual(live["counts"]["your_turn"], 1)
-        self.assertEqual(set(snap["usage"]), {"today", "month"})
+        self.assertEqual(set(snap["usage"]), {"today", "month", "week"})
         for rng in snap["usage"].values():
             self.assertEqual(set(rng), {"basis", "billing", "estimate_warning", "days", "totals", "providers",
-                                        "daily", "by_provider", "by_model", "by_profile"})
+                                        "daily", "by_provider", "by_model", "by_profile", "available", "reason"})
             self.assertEqual(rng["basis"], "estimated")
             self.assertFalse(rng["billing"])
         by_profile = {p["profile"]: p for p in snap["usage"]["month"]["by_profile"]}
