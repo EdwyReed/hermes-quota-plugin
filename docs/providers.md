@@ -24,41 +24,29 @@ and never blocks the rest.
 
 ### Burn-rate forecasts
 
-Providers report a snapshot, not a trend. Every cache refresh also appends one
-reading per numeric window to `~/.hermes/quota_history.json` (30-day cap), and
-once at least two readings of the same window epoch exist each gauge carries a
-small inline marker — `→ N%` on the bar row — showing how much is expected to be
-**left** when the period resets (`100 − projected used`), plus the burn pace in
-parentheses: `(2.7%/h)` for windows ending within ~1.5 days, `(3.6%/d)` for
-weekly/monthly ones. The pace is local — the slope across readings from the last
-minute (the projection itself still uses the recent-window average). The marker
-sits next to the current remaining value on every provider's bars, not just
-Nous. No paragraphs, confidence labels or sample counts in the UI; the number in
-the tooltip stays a one-liner.
+The Quota card and Agent Monitor use the same local `quota_history.json` readings
+(up to 30 days or 20,000 readings). `→ N% (pace)` estimates the percentage **left
+at the actual reset** if the observed pace continues. Pace is the change in used
+percentage points divided by the elapsed time between the two endpoints:
 
-Guards, because this is an estimate and must read as one:
+- Short windows (such as Today or 5h): use observations in the last three
+  hours, or since the window started if it is newer. Display pace per hour.
+- Long windows (such as weekly or monthly): use the earliest retained reading
+  in the current reset epoch. Display the same pace per day.
 
-* fewer than two samples → no marker at all; the minimum span is 30 min, but a
-  dense series (6+ readings) qualifies from 10 min, so a window whose epoch just
-  rolled over can show its marker immediately;
-* reset timestamps are matched with a tolerance (5 min floor, proportional to
-  the horizon up to 12 h), because providers often report the reset as
-  "now + remaining seconds" and an exact match would shatter one epoch into
-  singletons — last week's epoch still stays excluded;
-* the rate is fitted over the **recent** part of the epoch, not averaged from the
-  reset: a linear fit over the last W hours, where W follows the horizon (about
-  an eighth of it, clamped to 3–24 h). A day tracks its last few hours, a week
-  its last day or so, a month roughly its last day — so a change in pace shows
-  up quickly instead of being diluted by the whole epoch. Two readings always
-  give their plain delta, and a correction mid-epoch does not become a rate
-  change;
-* long horizons are damped rather than withheld or stretched: the tempo extends
-  at most 8× beyond the observed span (24 h floor), so a twelve-minute burst
-  cannot be multiplied across a month. As history accumulates the projection
-  reaches the real reset; a runaway pace still reads as "превысит".
+The selected endpoints must be at least 30 minutes apart. The latest reading
+must match the current cache observation and be at most 30 minutes old. History
+is separate for each provider, account, window and exact reset time. A counter
+correction starts a new segment; it never creates negative burn. Missing resets,
+ambiguous accounts, stale observations and insufficient history leave the plain
+gauge visible without a projection. Legacy Codex readings without account IDs
+cannot seed forecasts for current accounts.
 
-No history file yet means the plain provider gauges only — the first markers
-appear after the plugin has watched a window for a while.
+Green means more than 10% remains; yellow means some quota remains but no more
+than 10% (a fraction below 1% displays as `<1%`); red means the quota reaches
+zero by reset. Hover to see the measured interval, safe pace, last observation,
+and approximate time to exhaustion when applicable. This is a straight-line
+estimate, not a provider guarantee.
 
 ### Ollama
 

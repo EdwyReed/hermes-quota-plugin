@@ -145,6 +145,8 @@ class QuotaResult:
     accounts: list[Union[QuotaAccount, QuotaResult]] = field(default_factory=list)
     # Explicit label for legacy single-account provider records (Codex).
     account_label: Optional[str] = None
+    # Opaque account identity for local quota history; never a label or token.
+    account_id: Optional[str] = None
     local_requests: Optional[LocalRequests] = None
 
     def has_data(self) -> bool:

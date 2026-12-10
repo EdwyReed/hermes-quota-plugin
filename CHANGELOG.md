@@ -1,7 +1,17 @@
 # Changelog
 
-Newest first. Each entry matches an annotated `vX.Y.Z` tag; the tag message is
-the release note.
+Newest first. Upstream releases below have annotated `vX.Y.Z` tags.
+
+## 3.3.0 (fork)
+
+- Quota and Agent Monitor use the same pace-to-reset forecast. Short windows
+  use a three-hour lookback; long windows use the current quota cycle.
+- Desktop shows the projected remaining quota at reset and its pace. The
+  marker is green above 10%, yellow above 0% through 10%, and red at 0%.
+  Stale or ambiguous readings show no forecast. Minute-scale pace and
+  confidence badges are gone.
+- The fork retains read-only, opt-in shared Kanban and account metadata,
+  `snapshot --no-record`, and the 42,000-byte gateway snapshot budget.
 
 ## 3.1.0 — 2026-11-06
 

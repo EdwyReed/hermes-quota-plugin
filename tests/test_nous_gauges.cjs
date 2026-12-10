@@ -19,20 +19,22 @@ function primaryText(tree) {
 }
 
 const future = (hours) => new Date(Date.now() + hours * 3_600_000).toISOString();
+const observed_at = new Date().toISOString();
+const forecast = (projected_remaining, rate_percent_per_hour, pace_unit) => ({
+  projected_remaining, rate_percent_per_hour, pace_unit, verdict: 'fits',
+  observed_at, safe_rate_per_hour: 1, span_hours: 2,
+});
 const provider = {
   account_balances: [{currency: 'USD', total_balance: 12.34}],
   windows: [
     {label: 'Money', used_percent: 70},
     {label: 'Free quota', used_percent: null},
     {label: 'Today', used_percent: 25.9, reset_at: future(6),
-     forecast: {projected_percent: 52.4, verdict: 'fits', sample_count: 8,
-       local_rate_percent_per_hour: 2.5}},
+     forecast: forecast(47.6, 2.5, 'hour')},
     {label: 'This week', used_percent: 22.2, reset_at: future(7 * 24),
-     forecast: {projected_percent: 74.5, verdict: 'fits', sample_count: 14,
-       local_rate_percent_per_hour: 0.125}},
+     forecast: forecast(25.5, 0.125, 'day')},
     {label: 'This month', used_percent: 8.75, reset_at: future(28 * 24),
-     forecast: {projected_percent: 18.4, verdict: 'fits', sample_count: 15,
-       local_rate_percent_per_hour: 0.0625}},
+     forecast: forecast(81.6, 0.0625, 'day')},
   ],
 };
 
@@ -47,7 +49,7 @@ for (const mode of ['clean', 'dense']) {
   assert(text.includes('$12.34'), `${mode}: balance value missing from header`);
   const bars = nodes(tree, (n) => n.props?.role === 'progressbar');
   assert.equal(bars.length, 3, `${mode}: bars`);
-  // Today's remaining bar + the inline projection marker with its local pace.
+  // Today's remaining bar + the inline projection marker with its shared pace.
   assert.equal(Math.round(bars[0].props['aria-valuenow']), 74);
   assert(text.includes('→ 47.6% (2.5%/h)'), `${mode}: inline forecast marker/pace missing`);
   // Weekly/monthly windows state their pace per day, not per hour.
@@ -62,7 +64,7 @@ for (const mode of ['clean', 'dense']) {
 
   const codex = renderWidget({id: 'openai-codex', component: 'row', mode,
     provider: {windows: [{label: 'Session', used_percent: 50, reset_at: future(3),
-      forecast: {projected_percent: 80, verdict: 'fits', local_rate_percent_per_hour: 1.0}}],
+      forecast: forecast(20, 1, 'hour')}],
       details: ['Session: прогноз ≈80.0% (впишется), сейчас осталось ≈50.0%', 'Plan notes']}});
   const codexBar = nodes(codex, (n) => n.props?.role === 'progressbar')[0];
   assert.equal(bars[0].props.className, codexBar.props.className, 'shared bar styling');

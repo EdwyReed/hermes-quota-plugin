@@ -211,6 +211,7 @@ def fetch_xai_oauth_quota() -> Optional[QuotaResult]:
         label = email or f"Аккаунт {index + 1}"
         if index == 0:
             primary.account_label = label
+            primary.account_id = account_id
         else:
             primary.accounts.append(QuotaAccount(id=account_id, label=label, windows=result.windows, plan=result.plan, unavailable_reason=result.unavailable_reason, details=result.details))
     return primary

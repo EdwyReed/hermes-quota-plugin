@@ -8,6 +8,8 @@ from __future__ import annotations
 import sqlite3
 import time
 import unittest
+from copy import deepcopy
+from datetime import datetime, timezone
 from unittest import mock
 
 from monitor_fixtures import Home, anthropic_record, iso, load
@@ -15,6 +17,10 @@ from monitor_fixtures import Home, anthropic_record, iso, load
 quotas = load("quota_monitor.quotas")
 store = load("quota_monitor.store")
 qm = load("quota_monitor")
+
+
+def to_date(ts):
+    return datetime.fromtimestamp(ts, timezone.utc)
 
 
 class HistoryTest(unittest.TestCase):
@@ -106,28 +112,51 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(got, {("anthropic:work", "Current session"), ("anthropic:work", "Current week"),
                                ("openai-codex:home", "Session")})
 
-    def test_burn_slope_eta_and_fills_before_reset(self):
-        now = time.time()
-        reset = now + 3 * 3600
-        for i, used in enumerate((10.0, 20.0, 30.0)):  # +10 % per 30 min = 20 %/h
-            store.append_readings([("anthropic", "Current session", used, reset)], now=now - 3600 + i * 1800)
-        b = quotas.burn(now)
-        self.assertEqual(len(b), 1)
-        self.assertAlmostEqual(b[0]["per_hour"], 20.0, places=3)
-        self.assertEqual(b[0]["used"], 30.0)
-        self.assertAlmostEqual(b[0]["eta_full"], now + 3.5 * 3600, delta=2)
-        self.assertFalse(b[0]["fills_before_reset"], "3.5 h to full, reset in 3 h")
-        self.assertEqual(b[0]["reset"], reset)
-        store.append_readings([("anthropic", "Current session", 60.0, reset)], now=now)
-        self.assertTrue(quotas.burn(now)[0]["fills_before_reset"])
+    def _forecast_readings(self, now, samples, reset):
+        qh = load("quota_history")
+        def to_iso(ts):
+            return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+        for ts, used in samples:
+            record = {"anthropic": anthropic_record(used, 30, reset, now + 86400)}
+            self.home.quota_cache(record, to_iso(ts))
+            with mock.patch.object(qh, "datetime", mock.Mock(wraps=datetime, now=lambda *_: to_date(ts))):
+                qh.record_readings(record, to_iso(ts))
+        return qh
 
-    def test_burn_ignores_readings_before_a_reset(self):
+    def test_main_monitor_and_advice_share_the_latest_observation_and_actual_reset(self):
         now = time.time()
-        store.append_readings([("anthropic", "Current session", 90.0, now)], now=now - 5000)
-        store.append_readings([("anthropic", "Current session", 5.0, now + 18000)], now=now - 1800)
-        store.append_readings([("anthropic", "Current session", 10.0, now + 18000)], now=now)
-        b = quotas.burn(now)
-        self.assertAlmostEqual(b[0]["per_hour"], 10.0, places=3)
+        reset = now + 3600
+        qh = self._forecast_readings(now, [(now - 3900, 40), (now - 300, 80)], reset)
+        # The old SQLite predictor could use this future sample. The canonical
+        # monitor estimate must use exactly the same history as the main card.
+        store.append_readings([("anthropic", "Current session", 99.0, reset)], now=now + 30)
+        cache = quotas.read_cache()
+        primary = qh.attach_forecasts(deepcopy(cache), to_date(now))["providers"]["anthropic"]["windows"][0]["forecast"]
+        items = quotas.items_from_cache(cache, at=now)
+        burn = quotas.burn(items=items)[0]
+        self.assertEqual(primary, {k: burn[k] for k in primary})
+        self.assertEqual(burn["per_hour"], 40)
+        self.assertTrue(burn["fills_before_reset"])
+        self.assertAlmostEqual(burn["eta_full"], now + 1500, places=5)
+        advice = load("quota_monitor.advice")
+        entry = advice.quota_rows(items, [burn], {})[0]["windows"][0]
+        self.assertEqual(entry["burn_pct_per_hour"], primary["rate_percent_per_hour"])
+        self.assertEqual(entry["projected_remaining"], 0)
+        self.assertEqual(entry["verdict"], "exceeds")
+        self.assertTrue(entry["fills_before_reset"])
+        for field in ("used", "reset"):
+            different = deepcopy(items)
+            different[0]["windows"][0][field] += 1
+            self.assertIsNone(advice.quota_rows(different, [burn], {})[0]["windows"][0]["full"])
+        self.assertEqual(quotas.burn(now + 31 * 60), [])
+
+    def test_monitor_ignores_sqlite_only_estimates_and_new_reset(self):
+        now = time.time()
+        for ts, used in [(now - 3600, 10), (now, 20)]:
+            store.append_readings([("anthropic", "Current session", used, now + 7200)], now=ts)
+        self._forecast_readings(now, [(now - 3600, 10)], now + 7100)
+        self._forecast_readings(now, [(now, 20)], now + 7200)
+        self.assertNotIn("Current session", [b["window"] for b in quotas.burn(now)])
 
     def test_history_payload_shape_and_day_clamp(self):
         now = time.time()

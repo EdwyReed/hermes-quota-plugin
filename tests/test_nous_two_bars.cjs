@@ -41,7 +41,9 @@ const record = {
     {label: 'Money', used_percent: 70},
     {label: 'Free quota', used_percent: null},
     {label: 'Today', used_percent: 25.9, reset_at: new Date(Date.now() + 6 * 3_600_000).toISOString(),
-     forecast: {projected_percent: 52.4, verdict: 'fits', sample_count: 8}},
+     forecast: {projected_remaining: 47.6, verdict: 'fits', pace_unit: 'hour',
+       rate_percent_per_hour: 2, safe_rate_per_hour: 12.35, span_hours: 3,
+       observed_at: new Date().toISOString()}},
   ],
 };
 const nous = renderWidget({id: 'nous', component: 'row', provider: record});

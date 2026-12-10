@@ -2,11 +2,11 @@
 
 ```bash
 bash -n install.sh uninstall.sh
-python -m py_compile __init__.py commands.py quota_cache.py quota_providers/*.py
+python -m py_compile __init__.py commands.py quota_cache.py quota_history.py quota_providers/*.py quota_monitor/*.py
 python -m unittest discover -s tests -p "test_*.py"
 node --check desktop/plugin.js
 node --check tui/quota-panel.mjs
-node --test tests/tui-panel.test.mjs
+node --test tests/*.test.mjs tests/*.test.cjs tests/test_nous_*.cjs
 python scripts/scan_plugin.py
 hermes plugins doctor quota
 hermes quota refresh

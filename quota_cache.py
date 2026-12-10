@@ -208,6 +208,8 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
     }
     if res.account_label:
         record["account_label"] = res.account_label
+    if res.account_id:
+        record["account_id"] = res.account_id
     if res.local_requests is not None:
         record["local_requests"] = asdict(res.local_requests)
     if res.accounts:
