@@ -18,7 +18,6 @@ from .base import AccountBalance, QuotaAccount, QuotaResult, QuotaWindow, build_
 from .registry import PROVIDER_FETCHERS, register, get_fetcher
 
 from . import grok  # noqa: F401
-from . import groq  # noqa: F401
 from . import antigravity  # noqa: F401
 from . import builtin  # noqa: F401
 from . import openrouter  # noqa: F401

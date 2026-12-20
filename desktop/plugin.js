@@ -416,11 +416,6 @@ function applyStoredAll() {
 // Inlined as path data so the widget renders offline — no CDN fetch at render.
 // Providers without an entry fall back to a text monogram badge.
 const PROVIDER_SVGS = {
-	// Groq monogram; there is no remote icon dependency.
-	groq: {
-		viewBox: "0 0 24 24",
-		body: '<path d="M12 2a10 10 0 1 0 5.7 18.2l2.2 2.2 1.4-1.4-2.1-2.1A10 10 0 0 0 12 2zm0 2a8 8 0 0 1 5.8 13.5L15 14.7l-1.4 1.4 2.7 2.7A8 8 0 1 1 12 4z"></path>',
-	},
 	anthropic: {
 		viewBox: "0 0 24 24",
 		body: '<path d="M13.827 3.52h3.603L24 20h-3.603l-6.57-16.48zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 9.959L8.453 7.687 6.205 13.48H10.7z"></path>',
@@ -523,7 +518,6 @@ const PROVIDER_SVGS = {
 // (what the model picker shows). Visual style matches the main model menu:
 // neutral theme tokens, no brand colors.
 const PROVIDER_META = {
-	groq: { name: "Groq", mono: "GQ" },
 	anthropic: { name: "Anthropic", mono: "A" },
 	"openai-codex": { name: "OpenAI Codex", mono: "O" },
 	nous: { name: "Nous Portal", mono: "N" },
@@ -1522,7 +1516,7 @@ function QuotaChipWithBar() {
 			worstPid = pid;
 		}
 	}
-	const local = providers.filter(([pid, p]) => isProviderEnabled(pid) && (localRequests(p) || (pid === "groq" && isConfigured(p))));
+	const local = providers.filter(([pid, p]) => isProviderEnabled(pid) && localRequests(p));
 	if (worst == null) {
 		// Unknown Codex cannot be ranked. Keep it alongside the existing
 		// balance-only fallback; money has no meaningful worst percentage.
@@ -1664,7 +1658,7 @@ function ProviderChip({ pid, provider, alert = null, special = null }) {
 	const facts = accountFacts(provider);
 	const local = localRequests(provider);
 	const wallet = baseProviderId(pid) === "nous" ? facts.balances.find((b) => b.currency === "USD") : null;
-	const value = local ? localRequestsLine(local) : wallet ? providerBalanceText(pid, wallet) : pid === "groq" && isConfigured(provider) ? "Quota unknown" : provider?.display_accounts ? codexValue(r) : provider && provider.unavailable_reason ? tr("valueUnavailable") : r != null ? fmtPct(r) : facts.balances.length ? facts.balances.map((b) => balanceText(b)).join(" · ") : facts.available === true ? tr("valueAvailable") : facts.available === false ? tr("valueUnavailable") : "—";
+	const value = local ? localRequestsLine(local) : wallet ? providerBalanceText(pid, wallet) : provider?.display_accounts ? codexValue(r) : provider && provider.unavailable_reason ? tr("valueUnavailable") : r != null ? fmtPct(r) : facts.balances.length ? facts.balances.map((b) => balanceText(b)).join(" · ") : facts.available === true ? tr("valueAvailable") : facts.available === false ? tr("valueUnavailable") : "—";
 	const tone = provider?.display_accounts ? (provider.display_stale ? "muted" : toneForRemaining(r)) : providerTone(provider);
 	const dot = toneColor(tone);
 	const label = providerDisplayName(pid, provider);

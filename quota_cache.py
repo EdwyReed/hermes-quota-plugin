@@ -126,14 +126,7 @@ def _read_quota_cache() -> dict[str, Any]:
 
 
 def read_quota_cache() -> dict[str, Any]:
-    return _with_forecasts(_with_local_requests(_read_quota_cache()))
-
-
-def _with_local_requests(data):
-    # Configuration-only Groq card exists before any remote cache sweep.
-    from .quota_providers.groq import fetch_groq
-    data["providers"]["groq"] = _result_to_record(fetch_groq())
-    return data
+    return _with_forecasts(_read_quota_cache())
 
 
 def _with_forecasts(data):
