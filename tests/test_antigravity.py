@@ -96,14 +96,16 @@ def _fetch(summary=None, load=None):
             return (_LIVE if summary is None else summary), None
         return (_LOAD if load is None else load), None
 
-    with mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
+    with mock.patch.object(mod, "_fetch_via_agy_cli", return_value=None), \
+            mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
             mock.patch.object(mod, "_access_token", return_value=("ya29.fake", None)), \
             mock.patch.object(mod, "_post", side_effect=_post):
         return mod.fetch_antigravity_quota()
 
 
 def _fetch_with_post(post):
-    with mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
+    with mock.patch.object(mod, "_fetch_via_agy_cli", return_value=None), \
+            mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
             mock.patch.object(mod, "_access_token", return_value=("t", None)), \
             mock.patch.object(mod, "_post", side_effect=post):
         return mod.fetch_antigravity_quota()
@@ -111,7 +113,8 @@ def _fetch_with_post(post):
 
 class CredentialTests(unittest.TestCase):
     def test_no_credential_is_no_credentials(self):
-        with mock.patch.object(mod, "_load_credential", return_value=None):
+        with mock.patch.object(mod, "_fetch_via_agy_cli", return_value=None), \
+                mock.patch.object(mod, "_load_credential", return_value=None):
             self.assertEqual(
                 mod.fetch_antigravity_quota().unavailable_reason, "no-credentials")
 
@@ -448,6 +451,7 @@ class AntigravityOptInTests(unittest.TestCase):
         cli.config = config
         with mock.patch.dict(sys.modules, {"hermes_cli": cli, "hermes_cli.config": config}):
             with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(mod, "_fetch_via_agy_cli", return_value=None), \
                     mock.patch.object(mod, "_load_credential", return_value=None) as load_credential:
                 result = PROVIDER_FETCHERS["antigravity"]()
         self.assertEqual(result.unavailable_reason, "no-credentials")
@@ -537,6 +541,72 @@ class RegistrationTests(unittest.TestCase):
         for line in src.splitlines():
             if re.search(r"(?<!url)(?<!urllib\.)\bopen\(", line):
                 self.assertRegex(line, r"[\"']r[b]?[\"']", f"non-read open(): {line.strip()}")
+
+
+class AgyCliTests(unittest.TestCase):
+    _CLI_ENVELOPE = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 0.98785,
+                                "reset_time": "2026-12-27T19:06:26Z",
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.96968,
+                                "reset_time": "2026-12-21T00:06:26Z",
+                            },
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1},
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+
+    def test_cli_payload_parses_all_four_windows_without_http_or_creds(self):
+        done = types.SimpleNamespace(
+            returncode=0, stdout=json.dumps(self._CLI_ENVELOPE), stderr=""
+        )
+        with mock.patch.object(mod.subprocess, "run", return_value=done) as run, \
+                mock.patch.object(mod, "_load_credential") as load_cred, \
+                mock.patch.object(mod, "_post") as post:
+            result = mod.fetch_antigravity_quota()
+        self.assertIsNone(result.unavailable_reason)
+        self.assertIsNone(result.plan)
+        self.assertEqual(
+            [w.label for w in result.windows],
+            ["Gemini · 5h", "Gemini · week", "Claude/GPT · 5h", "Claude/GPT · week"],
+        )
+        self.assertAlmostEqual(result.windows[0].used_percent or 0.0, 3.03, places=2)
+        self.assertAlmostEqual(result.windows[1].used_percent or 0.0, 1.21, places=2)
+        self.assertEqual(result.windows[0].reset_at, "2026-12-21T00:06:26Z")
+        self.assertEqual(result.windows[1].reset_at, "2026-12-27T19:06:26Z")
+        load_cred.assert_not_called()
+        post.assert_not_called()
+        run.assert_called_once()
+
+    def test_cli_failure_falls_back_to_http_path(self):
+        with mock.patch.object(mod.subprocess, "run", side_effect=FileNotFoundError), \
+                mock.patch.object(mod, "_load_credential", return_value=None) as load_cred:
+            result = mod.fetch_antigravity_quota()
+        self.assertEqual(result.unavailable_reason, "no-credentials")
+        load_cred.assert_called_once_with()
 
 
 if __name__ == "__main__":

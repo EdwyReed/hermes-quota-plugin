@@ -2295,7 +2295,7 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 		? windows.map((w, i) => ({
 				label: w.label || "window",
 				color: SERIES_COLORS[i % SERIES_COLORS.length],
-				points: historyFor(monitor.history, id, provider, w.label),
+				points: historyFor(monitor.history, id, provider, w),
 			}))
 		: [];
 	const detailLines = details.filter(
@@ -3371,12 +3371,26 @@ function usageSummary(usage, nowMs = Date.now()) {
 	return { today: todayCost, mtd, last7, todayTokens: finiteNumber(asObject(todayUsage.totals).tokens) };
 }
 
-function historyFor(history, pid, provider, label) {
-	const account = provider?.account_id || provider?.id;
+function canonicalWindowLabel(labelOrWindow) {
+	const window = labelOrWindow && typeof labelOrWindow === "object" ? labelOrWindow : null;
+	if (typeof window?.key === "string" && window.key) return window.key;
+	const label = window ? window.label : labelOrWindow;
+	return String(label || "window").replace(/\s*·\s*\p{Decimal_Number}+(?:\.\p{Decimal_Number}+)?\s*\/\s*\p{Decimal_Number}+(?:\.\p{Decimal_Number}+)?\s+left$/iu, "");
+}
+
+function historyFor(history, pid, provider, labelOrWindow) {
+	const id = provider?.account_id || provider?.id;
+	const account = typeof id === "string" ? id.trim() : "";
 	if (pid === "openai-codex" && !account) return []; // Legacy identity-less history is ambiguous.
+	const ambiguous = (value) => /(?:^__invalid-|#[0-9]+$)/.test(value.trim());
+	if (ambiguous(pid.slice(pid.indexOf(":") + 1)) || ambiguous(account)) return [];
 	const key = pid === baseProviderId(pid) && account ? `${pid}:${account}` : pid;
-	const hit = asList(history && history.history).find((h) => h && key === h.provider && h.window === label);
-	return hit ? asList(hit.points).filter((p) => Array.isArray(p) && finiteNumber(p[0]) != null && finiteNumber(p[1]) != null) : [];
+	const label = canonicalWindowLabel(labelOrWindow);
+	return asList(history && history.history)
+		.filter((h) => h && key === h.provider && (h.window === label || canonicalWindowLabel(h.window) === label))
+		.flatMap((h) => asList(h.points))
+		.filter((p) => Array.isArray(p) && finiteNumber(p[0]) != null && finiteNumber(p[1]) != null)
+		.sort((a, b) => a[0] - b[0]);
 }
 
 /** "work is nearly full, home has room" — several accounts of one provider. */

@@ -154,9 +154,45 @@ class HistoryTest(unittest.TestCase):
         now = time.time()
         for ts, used in [(now - 3600, 10), (now, 20)]:
             store.append_readings([("anthropic", "Current session", used, now + 7200)], now=ts)
-        self._forecast_readings(now, [(now - 3600, 10)], now + 7100)
+        self._forecast_readings(now, [(now - 3600, 10)], now + 6900)
         self._forecast_readings(now, [(now, 20)], now + 7200)
         self.assertNotIn("Current session", [b["window"] for b in quotas.burn(now)])
+
+    def test_openrouter_merges_legacy_and_current_history_without_changing_advice_label(self):
+        qh = load("quota_history")
+        now = int(time.time()) - 1
+        then = now - 3600
+        reset = now + 3600
+        def providers(left):
+            return {"openrouter": {"windows": [
+                {"label": f"FREE · {left} / 50 left", "used_percent": 2 * (50 - left), "reset_at": iso(reset)},
+            ]}}
+        store.append_readings([("openrouter", "FREE · 50 / 50 left", 0, reset)], now=then)
+        for ts, left in ((then, 50), (now, 49)):
+            with mock.patch.object(qh, "datetime", mock.Mock(wraps=datetime, now=lambda *_: to_date(ts))):
+                qh.record_readings(providers(left), iso(ts))
+        self.home.quota_cache(providers(49), iso(now))
+        self.assertEqual(quotas.record_from_cache(), 1)
+        self.assertEqual([r[2] for r in self._rows()], ["FREE · 50 / 50 left", "FREE"])
+        self.assertEqual(quotas.history(then - 1, now + 1), [
+            {"provider": "openrouter", "window": "FREE", "points": [[then, 0], [now, 2]]},
+        ])
+        items = quotas.items_from_cache(at=now)
+        [burn] = quotas.burn(items=items)
+        [entry] = load("quota_monitor.advice").quota_rows(items, [burn], {})[0]["windows"]
+        self.assertEqual(burn["window"], "FREE · 49 / 50 left")
+        self.assertEqual(entry["window"], burn["window"])
+        self.assertEqual(entry["burn_pct_per_hour"], 2)
+        self.assertEqual(entry["projected_remaining"], 96)
+
+    def test_monitor_hides_ambiguous_account_history(self):
+        now = time.time() - 1
+        keys = ("test:stable#2", "test:__invalid-1", "test:stable")
+        for key in keys:
+            store.append_readings([(key, "Today", 10, None)], now=now - 30)
+        self.home.quota_cache({key: {"windows": [{"label": "Today", "used_percent": 20}]} for key in keys}, iso(now))
+        self.assertEqual(quotas.record_from_cache(), 1)
+        self.assertEqual([h["provider"] for h in quotas.history(now - 60, now + 1)], ["test:stable"])
 
     def test_history_payload_shape_and_day_clamp(self):
         now = time.time()

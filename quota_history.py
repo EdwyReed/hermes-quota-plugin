@@ -5,12 +5,17 @@ from __future__ import annotations
 import json
 import logging
 import math
-import re
 import os
+import re
 import threading
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+
+if __package__:
+    from .quota_providers.base import GENERATED_ACCOUNT_ID_PREFIX
+else:
+    from quota_providers.base import GENERATED_ACCOUNT_ID_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +28,13 @@ MAX_ENTRIES = 20_000
 MIN_SPAN = timedelta(minutes=30)
 MAX_SAMPLE_AGE = timedelta(minutes=30)
 SHORT_LOOKBACK = timedelta(hours=3)
+RESET_TOLERANCE = timedelta(minutes=2)
+JITTER_TOLERANCE_PP = 2.0
 LONG_WINDOW_HOURS = 36
+LONG_EPOCH_HOURS = 48
 
+_COUNTER_SUFFIX = re.compile(r"\s*·\s*\d+(?:\.\d+)?\s*/\s*\d+(?:\.\d+)?\s+left$", re.IGNORECASE)
+_ACCOUNT_COLLISION_SUFFIX = re.compile(r"#[0-9]+$")
 _LOCK = threading.Lock()
 
 
@@ -77,9 +87,20 @@ def load_history() -> list[dict[str, Any]]:
     return result
 
 
+def _ambiguous_account(value):
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    return value.startswith(GENERATED_ACCOUNT_ID_PREFIX) or bool(_ACCOUNT_COLLISION_SUFFIX.search(value))
+
+
 def _account_id(record):
     value = record.get("account_id") or record.get("id")
-    return value.strip() if isinstance(value, str) and value.strip() else None
+    return value.strip() if isinstance(value, str) and value.strip() and not _ambiguous_account(value) else None
+
+
+def ambiguous_provider_key(key: str) -> bool:
+    return _ambiguous_account(key.split(":", 1)[-1])
 
 
 def quota_records(providers):
@@ -93,7 +114,10 @@ def quota_records(providers):
             continue
         key = str(key)
         account_id = _account_id(record)
-        if account_id is None and key != "openai-codex":
+        ambiguous = ambiguous_provider_key(key) or _ambiguous_account(record.get("account_id") or record.get("id"))
+        if ambiguous:
+            account_id = None
+        elif account_id is None and key != "openai-codex":
             account_id = ""  # Existing provider/sibling key is the identity.
         stamp = record.get("fetched_at")
         yield key, record, account_id, None
@@ -101,7 +125,7 @@ def quota_records(providers):
         counts = Counter(map(_account_id, nested))
         for i, account in enumerate(nested):
             aid = _account_id(account)
-            if not aid or counts[aid] != 1 or f"{key}:{aid}" in providers:
+            if ambiguous or not aid or counts[aid] != 1 or f"{key}:{aid}" in providers:
                 aid = None
             yield f"{key}:{aid or f'account{i + 1}'}", account, aid, stamp
 
@@ -136,9 +160,21 @@ def _label(window):
     return str(window.get("label") or "window")
 
 
+def canonical_window_label(label_or_window):
+    """Return the stable series key without changing the displayed label."""
+    if isinstance(label_or_window, dict):
+        key = label_or_window.get("key")
+        if isinstance(key, str) and key:
+            return key
+        label_or_window = _label(label_or_window)
+    return _COUNTER_SUFFIX.sub("", label_or_window or "window")
+
+
 def _series_key(row):
-    key = (row.get("provider"), row.get("account_id", ""), row.get("label"))
-    return key if all(isinstance(part, str) for part in key) else None
+    provider, account, label = row.get("provider"), row.get("account_id", ""), row.get("label")
+    if all(isinstance(part, str) for part in (provider, account, label)):
+        return (provider, account, canonical_window_label(row))
+    return None
 
 
 def record_readings(providers: dict[str, Any], fetched_at: Optional[str] = None) -> int:
@@ -151,16 +187,19 @@ def record_readings(providers: dict[str, Any], fetched_at: Optional[str] = None)
         if aid is None or seen_at is None or not timedelta(0) <= now - seen_at <= MAX_SAMPLE_AGE:
             continue
         windows = _windows(record)
-        counts = Counter(map(_label, windows))
+        counts = Counter(map(canonical_window_label, windows))
         for window in windows:
-            label = _label(window)
             used = _used(window.get("used_percent"))
             reset = _parse_ts(window.get("reset_at"))
-            if counts[label] != 1 or used is None or (reset is not None and seen_at >= reset):
+            if (counts[canonical_window_label(window)] != 1 or used is None
+                    or (reset is not None and seen_at >= reset)):
                 continue
-            pending.append({"ts": _iso(seen_at), "provider": key, "account_id": aid,
-                            "label": label, "used_percent": used,
-                            "reset_at": _iso(reset) if reset is not None else None})
+            row = {"ts": _iso(seen_at), "provider": key, "account_id": aid,
+                   "label": _label(window), "used_percent": used,
+                   "reset_at": _iso(reset) if reset is not None else None}
+            if isinstance(window.get("key"), str) and window["key"]:
+                row["key"] = window["key"]
+            pending.append(row)
     if not pending:
         return 0
 
@@ -189,7 +228,7 @@ def record_readings(providers: dict[str, Any], fetched_at: Optional[str] = None)
     return len(added)
 
 
-def _long_window(window, reset, now):
+def _long_window(window, reset, now, earliest_epoch_ts=None):
     evidence = window.get("evidence")
     if isinstance(evidence, dict):
         raw_seconds = evidence.get("window_seconds", 0)
@@ -199,12 +238,13 @@ def _long_window(window, reset, now):
             seconds = 0
         if 0 < seconds < math.inf:
             return seconds > LONG_WINDOW_HOURS * 3600
-    label = _label(window).lower().split(" · ")[-1]
-    if re.search(r"\b(week(?:ly)?|month(?:ly)?)\b", label):
+    label = canonical_window_label(_label(window)).lower().split(" · ")[-1]
+    if re.search(r"\b(week(?:ly)?|month(?:ly)?|cycle)\b", label):
         return True
-    if label in {"today", "daily", "session", "current session", "5h"}:
+    if label in {"today", "daily", "session", "current session", "rolling", "2h", "5h"}:
         return False
-    return (reset - now).total_seconds() > LONG_WINDOW_HOURS * 3600
+    return ((earliest_epoch_ts is not None and (reset - earliest_epoch_ts) > timedelta(hours=LONG_EPOCH_HOURS))
+            or (reset - now) > timedelta(hours=LONG_WINDOW_HOURS))
 
 
 def forecast_window(window: dict[str, Any], history: list[dict[str, Any]],
@@ -213,11 +253,12 @@ def forecast_window(window: dict[str, Any], history: list[dict[str, Any]],
     """One secant and one projection, both anchored to the last actual reading."""
     used = _used(window.get("used_percent"))
     reset = _parse_ts(window.get("reset_at"))
-    if used is None or reset is None or reset <= now or (provider_id == "openai-codex" and not account_id):
+    if (used is None or reset is None or reset <= now or account_id is None
+            or (provider_id == "openai-codex" and not account_id)
+            or ambiguous_provider_key(provider_id) or _ambiguous_account(account_id)):
         return None
-    key = (provider_id, account_id, _label(window))
-    # Collapse identical observations. A conflicting/missing observation or a
-    # different reset starts a new segment; never join two sides of a rollover.
+    key = (provider_id, account_id, canonical_window_label(window))
+    # Collapse identical observations, but keep conflicts at the same timestamp.
     by_ts = defaultdict(set)
     for row in history:
         if _series_key(row) == key:
@@ -226,34 +267,45 @@ def forecast_window(window: dict[str, Any], history: list[dict[str, Any]],
                 by_ts[ts].add((_parse_ts(row.get("reset_at")), _used(row.get("used_percent"))))
     if not by_ts:
         return None
+
+    def epoch_value(ts):
+        entries = by_ts[ts]
+        if len(entries) == 1:
+            row_reset, value = next(iter(entries))
+            # Always compare with the current reset: nearby steps can still drift
+            # far enough in total to belong to a different or unstarted window.
+            if (row_reset is not None and abs(row_reset - reset) <= RESET_TOLERANCE
+                    and ts < min(reset, row_reset)):
+                return value
+        return None
+
     latest = max(by_ts)
     if (now - latest > MAX_SAMPLE_AGE or (observation is not None and latest != observation)
-            or by_ts[latest] != {(reset, used)}):
+            or epoch_value(latest) != used):
         return None
     epoch = []
     for ts in sorted(by_ts, reverse=True):
-        entries = by_ts[ts]
-        if len(entries) != 1:
-            break
-        row_reset, value = next(iter(entries))
-        if row_reset != reset or value is None or ts >= reset:
+        value = epoch_value(ts)
+        if value is None:
             break
         epoch.append((ts, value))
-    daily = _long_window(window, reset, now)
-    # From newest backwards: the first older value above the next value marks
-    # a counter correction. Use nothing before that drop, even if it is small.
+    daily = _long_window(window, reset, now, epoch[-1][0])
+    # Compare older readings to the lowest more recent value, not just its
+    # neighbor. This retains small dips but cuts at a genuine post-drop trough.
     oldest, old_used = latest, used
+    min_seen = used
     count = 0
     for ts, value in epoch:
-        if value > old_used or (not daily and latest - ts > SHORT_LOOKBACK):
+        if value - min_seen > JITTER_TOLERANCE_PP or (not daily and latest - ts > SHORT_LOOKBACK):
             break
+        min_seen = min(min_seen, value)
         oldest, old_used = ts, value
         count += 1
     span = latest - oldest
     if span < MIN_SPAN:
         return None
     hours = span.total_seconds() / 3600
-    rate = (used - old_used) / hours
+    rate = max(0.0, (used - old_used) / hours)
     hours_left = (reset - latest).total_seconds() / 3600
     remaining = 100 - used
     projected = remaining - rate * hours_left
@@ -299,21 +351,25 @@ def attach_forecasts(cache: dict[str, Any], now: Optional[datetime] = None,
     for key, record, aid, inherited in quota_records(cache.get("providers")):
         seen_at = observed_at(record, _parse_ts(inherited) if inherited is not None else stamp)
         windows = _windows(record)
-        counts = Counter(map(_label, windows))
-        prefixes = tuple(f"{label}: прогноз " for label in counts)
+        counts = Counter(map(canonical_window_label, windows))
         lines = record.get("details")
         if details and isinstance(lines, list):
-            lines[:] = [line for line in lines if not isinstance(line, str) or not line.startswith(prefixes)]
+            labels = {canonical_window_label(_label(window)) for window in windows}
+            for i in range(len(lines) - 1, -1, -1):
+                if isinstance(lines[i], str):
+                    label, marker, _ = lines[i].partition(": прогноз ")
+                    if marker and canonical_window_label(label) in labels:
+                        del lines[i]
         for window in windows:
             window.pop("forecast", None)
-            label = _label(window)
+            window_key = canonical_window_label(window)
             if (aid is None or seen_at is None or not timedelta(0) <= moment - seen_at <= MAX_SAMPLE_AGE
-                    or counts[label] != 1):
+                    or counts[window_key] != 1):
                 continue
-            forecast = forecast_window(window, series.get((key, aid, label), []), key, moment,
+            forecast = forecast_window(window, series.get((key, aid, window_key), []), key, moment,
                                        account_id=aid, observation=seen_at)
             if forecast is not None:
                 window["forecast"] = forecast
                 if details and (lines is None or isinstance(lines, list)):
-                    record.setdefault("details", []).append(_forecast_line(label, forecast))
+                    record.setdefault("details", []).append(_forecast_line(_label(window), forecast))
     return cache

@@ -66,3 +66,43 @@ test("a stale, future, resetless, expired or legacy forecast cannot render", () 
   ]);
   assert.deepEqual(markers(tree), []);
 });
+
+function sparkline(node) {
+  if (!node || typeof node !== "object") return undefined;
+  if (Array.isArray(node)) return node.map(sparkline).find(Boolean);
+  return node.props?.["data-sparkline"] ? node : sparkline(node.props?.children);
+}
+
+function historyCard(id, window, history, account_id) {
+  return renderWidget({ id, component: "row", provider: { account_id, windows: [window] },
+    monitor: { history: { history } } });
+}
+
+test("OpenRouter sparkline joins canonical and older counter labels in timestamp order", () => {
+  const label = "FREE · 47 / 50 left";
+  const tree = historyCard("openrouter", windowWith(null, at(4), label), [
+    { provider: "openrouter", window: "FREE", points: [[300, 6]] },
+    { provider: "openrouter", window: "FREE · 49.0/50 LEFT", points: [[200, 2]] },
+    { provider: "openrouter", window: "FREE · 50 / 50 left", points: [[100, 0]] },
+    { provider: "openrouter", window: "FREE 1 · 35 / 50 left", points: [[150, 30]] },
+    { provider: "openrouter:second", window: "FREE", points: [[250, 10]] },
+  ]);
+  const chart = sparkline(tree);
+  assert.ok(chart);
+  const paths = chart.props.children.flat().filter((node) => node.type === "path");
+  assert.equal(paths.length, 1);
+  assert.equal(paths[0].props.d, "M0.00 53.00 L50.00 51.96 L100.00 49.88");
+  assert.match(JSON.stringify(tree), /FREE · 47 \/ 50 left/);
+});
+
+test("Desktop history respects explicit window keys and ignores ambiguous accounts", () => {
+  const w = { ...windowWith(null), key: "stable-window" };
+  for (const [id, account, visible] of [
+    ["nous", undefined, true], ["nous:team#2", "team", false],
+    ["nous:__invalid-1", undefined, false], ["nous", "team#2", false],
+  ]) {
+    const provider = id === "nous" && account ? `nous:${account}` : id;
+    const tree = historyCard(id, w, [{ provider, window: "stable-window", points: [[100, 0], [200, 2]] }], account);
+    assert.equal(Boolean(sparkline(tree)), visible, id);
+  }
+});

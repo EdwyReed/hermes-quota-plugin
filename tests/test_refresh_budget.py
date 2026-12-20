@@ -190,7 +190,8 @@ class DeadlineIsActuallyUsedTests(unittest.TestCase):
                     else {"currentTier": {"id": "g1-pro-tier"}}, None)
 
         clock = FakeClock()
-        with mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
+        with mock.patch.object(mod, "_fetch_via_agy_cli", return_value=None), \
+             mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
              mock.patch.object(mod, "_access_token", return_value=("t", None)), \
              mock.patch.object(mod, "_post", side_effect=_post), \
              mock.patch.object(base_mod.time, "monotonic", clock):
@@ -211,7 +212,8 @@ class DeadlineIsActuallyUsedTests(unittest.TestCase):
             clock.advance(kwargs.get("timeout", 0.0))
             return None, None
 
-        with mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
+        with mock.patch.object(mod, "_fetch_via_agy_cli", return_value=None), \
+             mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
              mock.patch.object(mod, "_access_token",
                                side_effect=lambda *a, **k: (clock.advance(mod._TIMEOUT_S),
                                                              ("t", None))[1]), \
@@ -353,7 +355,8 @@ class HappyPathsUnchangedTests(unittest.TestCase):
                 return _antigravity_buckets(), None
             return {"paidTier": "g1-pro-tier"}, None
 
-        with mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
+        with mock.patch.object(mod, "_fetch_via_agy_cli", return_value=None), \
+             mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
              mock.patch.object(mod, "_access_token", return_value=("t", None)), \
              mock.patch.object(mod, "_post", side_effect=_post):
             result = mod.fetch_antigravity_quota()
@@ -404,7 +407,8 @@ class HappyPathsUnchangedTests(unittest.TestCase):
         for status, expected in ((500, "http-500"), (404, "http-404"),
                                  (503, "http-503"), (429, "http-429")):
             with self.subTest(status=status):
-                with mock.patch.object(mod, "_load_credential",
+                with mock.patch.object(mod, "_fetch_via_agy_cli", return_value=None), \
+                     mock.patch.object(mod, "_load_credential",
                                        return_value={"token": "tok"}), \
                      mock.patch.object(mod, "_access_token",
                                        return_value=("tok", None)), \
@@ -418,7 +422,8 @@ class HappyPathsUnchangedTests(unittest.TestCase):
     def test_a_genuine_exhausted_budget_is_still_timeout(self):
         """Control: no status at all is a zero-length slice, i.e. a timeout."""
         mod = importlib.import_module("quota_providers.antigravity")
-        with mock.patch.object(mod, "_load_credential",
+        with mock.patch.object(mod, "_fetch_via_agy_cli", return_value=None), \
+             mock.patch.object(mod, "_load_credential",
                                return_value={"token": "tok"}), \
              mock.patch.object(mod, "_access_token", return_value=("tok", None)), \
              mock.patch.object(mod, "_post", return_value=(None, None)), \

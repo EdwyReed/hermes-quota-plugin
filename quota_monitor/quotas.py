@@ -8,7 +8,7 @@ history commands catch up from the cache too, so a refresh done by any copy of t
 from __future__ import annotations
 
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,6 +35,8 @@ def _windows(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
             continue
         row = {"label": w.get("label") or "window", "used": num(w.get("used_percent")),
                "reset": iso_ts(w.get("reset_at"))}
+        if isinstance(w.get("key"), str) and w["key"]:
+            row["key"] = w["key"]
         if "forecast" in w:
             row["forecast"] = w["forecast"]
         out.append(row)
@@ -76,12 +78,11 @@ def readings(items: List[Dict[str, Any]]) -> List[Tuple[str, str, float, Optiona
         key = it["history_provider"]
         if key is None or it.get("unavailable") or it.get("stale"):
             continue
-        seen = set()
-        for w in it["windows"]:
-            if w["used"] is None or w["label"] in seen:
-                continue
-            seen.add(w["label"])
-            out.append((key, w["label"], w["used"], w["reset"]))
+        windows = [(quota_history.canonical_window_label(w), w) for w in it["windows"]]
+        counts = Counter(label for label, _ in windows)
+        for label, w in windows:
+            if w["used"] is not None and counts[label] == 1:
+                out.append((key, label, w["used"], w["reset"]))
     return out
 
 
@@ -118,7 +119,8 @@ def record_from_cache(cache: Optional[Dict[str, Any]] = None, home: Optional[Pat
 def history(start: float, end: float) -> List[Dict[str, Any]]:
     series: Dict[Tuple[str, str], List[List[float]]] = defaultdict(list)
     for ts, prov, win, used, _reset in store.history_rows(start, end):
-        series[(prov, win)].append([ts, used])
+        if not quota_history.ambiguous_provider_key(prov):
+            series[(prov, quota_history.canonical_window_label(win))].append([ts, used])
     return [{"provider": p, "window": w, "points": sorted(pts)} for (p, w), pts in series.items()]
 
 

@@ -78,6 +78,22 @@ class ForecastMath(unittest.TestCase):
             rows = [reading(-1, 10, "Other", reset), reading(0, 11, "Other", reset)]
             self.assertEqual(forecast(rows, 11, "Other", reset)["pace_unit"], unit)
 
+    def test_billing_cycle_does_not_turn_hourly_near_reset(self):
+        for label in ("Chat", "Completions", "Included", "API", "On-demand", "Included credits"):
+            with self.subTest(label=label):
+                rows = [reading(t, u, label, reset=12) for t, u in [(-240, 2), (-2, 60), (0, 62)]]
+                f = forecast(rows, 62, label, reset=12)
+                self.assertEqual(f["pace_unit"], "day")
+                self.assertEqual(f["span_hours"], 240)
+                self.assertEqual(f["rate_percent_per_hour"], 0.25)
+        rows = [reading(-6, 10, "Cycle", 1), reading(0, 16, "Cycle", 1)]
+        self.assertEqual(forecast(rows, 16, "Cycle", reset=1)["pace_unit"], "day")
+        for label in ("Rolling", "Models · 2h"):
+            # Explicit short labels outrank heuristic duration evidence.
+            rows = [reading(t, u, label, 12) for t, u in [(-40, 4), (-2, 5), (0, 6)]]
+            f = forecast(rows, 6, label, reset=12)
+            self.assertEqual((f["pace_unit"], f["span_hours"]), ("hour", 2))
+
     def test_actual_reset_not_capped_to_one_day(self):
         rows = [reading(-1, 10, "This week", 168), reading(0, 11, "This week", 168)]
         f = forecast(rows, 11, "This week", 168)
@@ -125,24 +141,73 @@ class ForecastMath(unittest.TestCase):
         self.assertIsNone(run([clean[0], reading(1/120, 20)], 20))
         self.assertIsNone(run(clean + [reading(-0.5, 19)], 20))
 
-    def test_counter_drop_starts_new_segment(self):
-        for old, corrected in ((80, 20), (20, 19.6)):
-            with self.subTest(corrected=corrected):
-                self.assertIsNone(run([reading(-1, old), reading(0, corrected)], corrected))
-                rows = [reading(-2, old), reading(-1, corrected), reading(0, corrected + 1)]
-                f = forecast(rows, corrected + 1)
-                self.assertEqual(f["rate_percent_per_hour"], 1)
-                self.assertEqual(f["span_hours"], 1)
+    def test_antigravity_style_shard_jitter_during_burn_and_idle(self):
+        offsets = [0, 0.6, 0.1, 0.8, 0.0, 0.55, -0.2, 0.3, -0.5]
+        for label, unit in (("Gemini · 5h", "hour"), ("Gemini · week", "day")):
+            for step in (0.25, 0):
+                with self.subTest(label=label, step=step):
+                    samples = [10 + i * step + offset for i, offset in enumerate(offsets)]
+                    rows = [reading((i - 8) / 4, u, label, provider="antigravity")
+                            for i, u in enumerate(samples)]
+                    f = qh.forecast_window(win(label, samples[-1]), rows, "antigravity", NOW)
+                    assert f is not None
+                    self.assertEqual((f["span_hours"], f["sample_count"], f["pace_unit"]), (2, 9, unit))
+                    self.assertEqual(f["rate_percent_per_hour"], 0.75 if step else 0)
+                    if not step:
+                        self.assertEqual(f["remaining_percent"], f["projected_remaining"])
+                        self.assertIsNone(f["hours_to_zero"])
+
+    def test_anthropic_integer_drop_and_exact_jitter_boundary(self):
+        label = "Current session"
+        for oldest, middle in ((9, 11), (12, 11)):
+            rows = [reading(t, u, label, provider="anthropic") for t, u in [(-2, oldest), (-1, middle), (0, 10)]]
+            f = qh.forecast_window(win(label, 10), rows, "anthropic", NOW)
+            assert f is not None
+            self.assertEqual(f["sample_count"], 3)
+            self.assertEqual(f["rate_percent_per_hour"], 0.5 if oldest == 9 else 0)
+
+    def test_counter_drop_starts_new_segment_at_trough(self):
+        self.assertIsNone(run([reading(-1, 80), reading(0, 20)], 20))
+        for old, trough, latest in ((80, 20, 21), (50, 30, 35), (32.01, 30, 35)):
+            rows = [reading(-2, old), reading(-1, trough), reading(0, latest)]
+            f = forecast(rows, latest)
+            self.assertEqual(f["rate_percent_per_hour"], latest - trough)
+            self.assertEqual(f["span_hours"], 1)
         alternating = [reading(-i, 0 if i % 2 else 99) for i in range(6, -1, -1)]
         self.assertEqual(forecast(alternating, 99)["span_hours"], 1)
 
-    def test_exact_epoch_and_window_identity_with_or_without_counter_drop(self):
+    def test_ttl_jitter_matches_current_reset_including_latest(self):
+        rows = [reading(t, u, "Weekly", reset=24 + s / 3600)
+                for t, u, s in [(-22, 10, -90), (-6, 18, 1), (-1, 20, -1), (0, 21, 90)]]
+        f = forecast(rows, 21, "Weekly")
+        self.assertEqual((f["sample_count"], f["span_hours"], f["rate_percent_per_hour"]), (4, 22, 0.5))
+        self.assertEqual(f["projected_remaining"], 67)  # uses cache reset, not the jittered anchor
+        self.assertIsNone(qh.forecast_window(win("Weekly", 21), rows, "nous", NOW, observation=time_at(-1)))
+        self.assertIsNone(run(rows + [reading(0, 21, "Weekly")], 21, "Weekly"))  # conflicting anchor
+        edge = [reading(-1, 10, reset=24 + 120 / 3600), reading(0, 11, reset=24 - 120 / 3600)]
+        self.assertEqual(forecast(edge, 11)["sample_count"], 2)
+        self.assertIsNone(run([reading(-1, 10), reading(0, 11, reset=24 + 121 / 3600)], 11))
+
+    def test_rollover_and_sliding_idle_reset_break_epoch(self):
+        for offset in (-5/60, 5/60):
+            prior = reading(-2, 10, reset=24 + offset)
+            self.assertIsNone(run([prior, reading(0, 20)], 20))
+            f = forecast([prior, reading(-1, 15), reading(0, 20)], 20)
+            self.assertEqual((f["span_hours"], f["sample_count"], f["rate_percent_per_hour"]), (1, 2, 5))
+        sliding = [reading(-i / 60, 0, reset=24 - i / 60) for i in range(35, -1, -1)]
+        self.assertIsNone(run(sliding, 0))
+        # A reading at/after its own reset cannot seed a forecast, even if it
+        # occurred before the cache's reset and is within the reset tolerance.
+        self.assertIsNone(run([reading(-1, 10, reset=0), reading(0, 20, reset=0)], 20, reset=1/60))
+
+    def test_series_identity_and_unusable_readings(self):
         rows = [reading(-2, 10), reading(0, 20)]
         self.assertEqual(forecast(rows, 20)["rate_percent_per_hour"], 5)
-        for different in (reading(-2, 10, reset=24.001), reading(-2, 10, "Weekly"),
-                          reading(-2, 10, provider="nous:backup")):
+        for different in (reading(-2, 10, "Weekly"), reading(-2, 10, provider="nous:backup")):
             self.assertIsNone(run([different, rows[1]], 20))
-        self.assertIsNone(run([rows[0], reading(-1, 15, reset=23.999), rows[1]], 20))
+        for blocker in (reading(-1, 15, reset=None), reading(-1, None)):
+            self.assertIsNone(run([rows[0], blocker, rows[1]], 20))
+        self.assertIsNone(run([rows[0], reading(-1, 15), reading(-1, 16), rows[1]], 20))
         # Timestamp spelling changes, not actual epoch identity.
         self.assertEqual(run([{**rows[0], "reset_at": rows[0]["reset_at"].replace("+00:00", "Z")}, rows[1]], 20), run(rows, 20))
         for reset in (None, 0, -1):
@@ -217,6 +282,64 @@ class HistoryIntegration(unittest.TestCase):
             self.assertEqual(self.record(prior, -0.5), 1)
             self.assertEqual(self.record(current, 0), 1)
             self.assertNotIn("forecast", self.annotate(current)[key]["windows"][0])
+
+    def test_dynamic_counter_labels_match_existing_history_without_changing_display(self):
+        old = reading(-0.5, 0, "FREE · 50 / 50 left", provider="openrouter")
+        self.path.write_text(json.dumps({"readings": [old]}), encoding="utf-8")
+        label = "FREE · 49.0/50 LEFT"
+        latest = win(label, 2)
+        record = {"openrouter": {"windows": [latest], "details": ["FREE · 50 / 50 left: прогноз old"]}}
+        self.assertEqual(self.record(record, 0), 1)
+        self.assertEqual(self.record({"openrouter": {"windows": [win("FREE · 49/50 left", 2)]}}, 0), 0)
+        self.annotate(record)
+        self.assertEqual(latest["label"], label)
+        self.assertEqual(latest["forecast"]["rate_percent_per_hour"], 4)
+        self.assertEqual(len(record["openrouter"]["details"]), 1)
+        self.assertTrue(record["openrouter"]["details"][0].startswith(label + ": прогноз "))
+        self.assertEqual(qh.canonical_window_label("FREE 1 · 49 / 50 left"), "FREE 1")
+        self.assertEqual(qh.canonical_window_label("FREE · 49 / 50 left now"), "FREE · 49 / 50 left now")
+        duplicate = win("FREE · 48 / 50 left", 4)
+        record["openrouter"]["windows"].append(duplicate)
+        self.assertEqual(self.record(record, 0), 0)
+        self.annotate(record)
+        self.assertNotIn("forecast", latest)
+        self.assertNotIn("forecast", duplicate)
+
+    def test_explicit_window_key_survives_label_change(self):
+        for at, label, used in ((-0.5, "Old name", 10), (0, "New name", 12)):
+            current = win(label, used, key="daily-quota")
+            providers = {"p": {"windows": [current]}}
+            self.assertEqual(self.record(providers, at), 1)
+        self.annotate(providers)
+        self.assertEqual(current["forecast"]["rate_percent_per_hour"], 4)
+        self.assertEqual(current["label"], "New name")
+
+    def test_generated_and_collision_accounts_are_display_only(self):
+        def record(**fields):
+            return {"windows": [win("Today", 20)], **fields}
+        providers = {
+            "p:__invalid-1": record(),
+            "p:a#2": record(account_id="a"),
+            "p:a#3": record(),
+            "p:b": record(account_id="b#2"),
+            "p": record(id="__invalid-limit"),
+            "openai-codex": {"accounts": [record(id="__invalid-1"), record(id="a#2")]},
+        }
+        records = list(qh.quota_records(providers))
+        self.assertEqual(len(records), 8)
+        self.assertTrue(all(aid is None for _, _, aid, _ in records))
+        # Even old history written before ambiguity was rejected cannot seed estimates.
+        rows = [reading(t, 20, provider=p, account_id=aid)
+                for p, aid in [("p:__invalid-1", ""), ("p:a#2", "a"), ("p:a#3", ""),
+                               ("p:b", "b#2"), ("p", "__invalid-limit"), ("openai-codex:a#2", "a#2")]
+                for t in (-0.5, 0)]
+        self.path.write_text(json.dumps({"readings": rows}), encoding="utf-8")
+        self.assertEqual(self.record(providers, 0), 0)
+        self.annotate(providers)
+        for _, r, _, _ in records:
+            for w in r.get("windows", []):
+                self.assertNotIn("forecast", w)
+        self.assertIsNone(qh.forecast_window(win("Today", 20), rows, "p:b", NOW, account_id="b#2"))
 
     def test_legacy_codex_rows_cannot_seed_any_current_account(self):
         self.path.write_text(json.dumps({"readings": [reading(-0.5, 10, "Session", provider="openai-codex")]}), encoding="utf-8")

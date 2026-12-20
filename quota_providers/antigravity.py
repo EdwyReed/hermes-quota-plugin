@@ -82,6 +82,9 @@ _TIMEOUT_S = 15.0
 # given the smallest share and skipped when nothing is left.
 _FETCH_BUDGET_S = 18.0
 _PLAN_BUDGET_S = 2.0
+_AGY_CLI_TIMEOUT_S = 12.0
+_AGY_CLI_ARGS = ("-p", "/usage", "--output-format", "json")
+_LINUX_AGY_FALLBACK = "~/.local/bin/agy"
 
 _CRED_TARGET = "gemini:antigravity"
 
@@ -328,7 +331,7 @@ def _buckets(payload: Any) -> dict[str, dict[str, Any]]:
         for bucket in group.get("buckets") or ():
             if not isinstance(bucket, dict):
                 continue
-            bucket_id = bucket.get("bucketId") or bucket.get("bucket_id")
+            bucket_id = bucket.get("bucketId") or bucket.get("bucket_id") or bucket.get("id")
             if isinstance(bucket_id, str) and bucket_id and bucket_id not in found:
                 found[bucket_id] = bucket
     return found
@@ -406,10 +409,66 @@ def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
     return None
 
 
+def _fetch_via_agy_cli(*, timeout: float = _AGY_CLI_TIMEOUT_S) -> Optional[dict[str, Any]]:
+    """Fetch quota summary directly via ``agy -p /usage --output-format json``.
+
+    Uses Antigravity's own CLI instead of calling internal HTTP endpoints or
+    reading OAuth credentials directly. Returns the ``command.data`` dict (with
+    ``groups``) on success, or None if the CLI is missing, fails, or times out.
+    """
+    if timeout <= 0:
+        return None
+    candidates = ["agy"]
+    if sys.platform == "linux":
+        import os
+
+        fallback = os.path.expanduser(_LINUX_AGY_FALLBACK)
+        if os.path.isfile(fallback):
+            candidates.append(fallback)
+    for binary in candidates:
+        try:
+            done = subprocess.run(
+                [binary, *_AGY_CLI_ARGS],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except FileNotFoundError:
+            continue
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if done.returncode != 0 or not done.stdout:
+            return None
+        try:
+            envelope = json.loads(done.stdout)
+        except ValueError:
+            return None
+        if not isinstance(envelope, dict) or envelope.get("status") != "SUCCESS":
+            return None
+        command = envelope.get("command")
+        data = command.get("data") if isinstance(command, dict) else None
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _windows_from_summary(payload: Any) -> list[QuotaWindow]:
+    found = _buckets(payload)
+    return [w for w in (
+        _window(found[bucket_id], f"{group} · {label}")
+        for bucket_id, label, group in _BUCKETS if bucket_id in found
+    ) if w is not None]
+
+
 def fetch_antigravity_quota() -> QuotaResult:
     # The refresh, quota and plan calls are serial; they share one deadline so
     # the provider as a whole stays inside quota_cache.REFRESH_BUDGET_S.
     deadline = Deadline(_FETCH_BUDGET_S)
+    cli_payload = _fetch_via_agy_cli(timeout=deadline.slice(_AGY_CLI_TIMEOUT_S))
+    if cli_payload is not None:
+        cli_windows = _windows_from_summary(cli_payload)
+        if cli_windows:
+            return QuotaResult(label=_PROVIDER_ID, windows=cli_windows, plan=None)
     cred = _load_credential()
     if not cred:
         return build_unavailable(_PROVIDER_ID, "no-credentials")
