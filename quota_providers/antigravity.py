@@ -71,6 +71,7 @@ _PUBLIC_CLIENT_CREDENTIAL = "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"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
 _BASE = "https://daily-cloudcode-pa.googleapis.com"
 _QUOTA_PATH = "/v1internal:retrieveUserQuotaSummary"
+_MODEL_QUOTA_PATH = "/v1internal:retrieveUserQuota"
 _LOAD_PATH = "/v1internal:loadCodeAssist"
 _USER_AGENT = "antigravity/2.8.0 windows/amd64"
 _TIMEOUT_S = 15.0
@@ -350,6 +351,43 @@ def _window(bucket: dict[str, Any], label: str) -> Optional[QuotaWindow]:
                        reset_at=reset)
 
 
+def _gemini_model_window(payload: Any) -> Optional[QuotaWindow]:
+    """Fallback Gemini window from ``/v1internal:retrieveUserQuota`` buckets.
+
+    When ``retrieveUserQuotaSummary`` omits the Gemini group (returning only
+    ``3p-*``), per-model buckets still report ``remainingFraction`` and
+    ``resetTime`` for ``gemini-*`` models. Pick the tightest (highest-used)
+    Gemini bucket so the card reflects the binding limit without flooding UI.
+    """
+    if not isinstance(payload, dict):
+        return None
+    if isinstance(payload.get("response"), dict):
+        payload = payload["response"]
+    buckets = payload.get("buckets")
+    if not isinstance(buckets, list):
+        return None
+    best: Optional[QuotaWindow] = None
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            continue
+        model_id = bucket.get("modelId") or bucket.get("model_id")
+        if not isinstance(model_id, str) or not model_id.lower().startswith("gemini-"):
+            continue
+        candidate = _window(bucket, "Gemini · models")
+        if candidate is None:
+            continue
+        if best is None:
+            best = candidate
+            continue
+        best_used = best.used_percent or 0.0
+        cand_used = candidate.used_percent or 0.0
+        if cand_used > best_used or (
+            cand_used == best_used and candidate.reset_at and not best.reset_at
+        ):
+            best = candidate
+    return best
+
+
 def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
     """Plan name from loadCodeAssist, or None. paidTier first: Google reports
     currentTier as ``free-tier`` even on a paid subscription (verified live).
@@ -401,6 +439,14 @@ def fetch_antigravity_quota() -> QuotaResult:
         _window(found[bucket_id], f"{group} · {label}")
         for bucket_id, label, group in _BUCKETS if bucket_id in found
     ) if w is not None]
+    has_gemini_summary = any(bid in found for bid in ("gemini-5h", "gemini-weekly"))
+    if not has_gemini_summary and not deadline.expired():
+        model_payload, _model_status = _post(
+            _MODEL_QUOTA_PATH, access_token, timeout=deadline.slice(_TIMEOUT_S)
+        )
+        gemini_window = _gemini_model_window(model_payload)
+        if gemini_window is not None:
+            windows.insert(0, gemini_window)
     if not windows:
         return build_unavailable(_PROVIDER_ID, "no-data")
     # The plan name is cosmetic, so it gets a small slice and is skipped rather

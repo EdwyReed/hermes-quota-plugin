@@ -350,6 +350,63 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(len(result.windows), 4)
         self.assertIsNone(result.plan)
 
+    def test_gemini_model_fallback_when_summary_omits_gemini(self):
+        summary_only_3p = {"groups": [_LIVE["groups"][1]]}
+        model_buckets = {
+            "buckets": [
+                {"modelId": "claude-opus-5-5-high", "remainingFraction": 0.1,
+                 "resetTime": "2026-12-20T22:00:00Z"},
+                {"modelId": "gemini-3-flash", "remainingFraction": 0.85,
+                 "resetTime": "2026-12-20T22:49:54Z"},
+                {"modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.60,
+                 "resetTime": "2026-12-20T22:49:54Z"},
+            ]
+        }
+
+        def _post(path, token, **kwargs):  # noqa: ANN001, ANN003, ARG001
+            if path.endswith(mod._QUOTA_PATH):
+                return summary_only_3p, None
+            if path.endswith(mod._MODEL_QUOTA_PATH):
+                return model_buckets, None
+            return _LOAD, None
+
+        result = _fetch_with_post(_post)
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual(
+            [w.label for w in result.windows],
+            ["Gemini · models", "Claude/GPT · 5h", "Claude/GPT · week"],
+        )
+        self.assertIsNotNone(result.windows[0].used_percent)
+        self.assertAlmostEqual(result.windows[0].used_percent or 0.0, 40.0, places=2)
+        self.assertEqual(result.windows[0].reset_at, "2026-12-20T22:49:54Z")
+
+    def test_gemini_model_fallback_skipped_when_summary_has_gemini(self):
+        seen_paths = []
+
+        def _post(path, token, **kwargs):  # noqa: ANN001, ANN003, ARG001
+            seen_paths.append(path)
+            if path.endswith(mod._QUOTA_PATH):
+                return _LIVE, None
+            return _LOAD, None
+
+        result = _fetch_with_post(_post)
+        self.assertEqual(len(result.windows), 4)
+        self.assertNotIn(mod._MODEL_QUOTA_PATH, seen_paths)
+
+    def test_gemini_model_fallback_failure_keeps_3p_windows(self):
+        summary_only_3p = {"groups": [_LIVE["groups"][1]]}
+
+        def _post(path, token, **kwargs):  # noqa: ANN001, ANN003, ARG001
+            if path.endswith(mod._QUOTA_PATH):
+                return summary_only_3p, None
+            if path.endswith(mod._MODEL_QUOTA_PATH):
+                return None, 500
+            return _LOAD, None
+
+        result = _fetch_with_post(_post)
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual([w.label for w in result.windows], ["Claude/GPT · 5h", "Claude/GPT · week"])
+
 
 class AntigravityOptInTests(unittest.TestCase):
     def _enabled_via_config(self, value):
