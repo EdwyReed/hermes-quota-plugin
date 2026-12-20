@@ -130,11 +130,7 @@ def read_quota_cache() -> dict[str, Any]:
 
 
 def _with_local_requests(data):
-    # Rolling counters must be sampled at read time, not the remote quota sweep.
-    # No refresh/network/credentials; preserve remote providers and their age.
-    from .quota_providers.nvidia import fetch_nvidia
-    data["providers"]["nvidia"] = _result_to_record(fetch_nvidia())
-    # Configuration-only Groq card also exists before any remote cache sweep.
+    # Configuration-only Groq card exists before any remote cache sweep.
     from .quota_providers.groq import fetch_groq
     data["providers"]["groq"] = _result_to_record(fetch_groq())
     return data

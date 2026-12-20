@@ -421,11 +421,6 @@ const PROVIDER_SVGS = {
 		viewBox: "0 0 24 24",
 		body: '<path d="M12 2a10 10 0 1 0 5.7 18.2l2.2 2.2 1.4-1.4-2.1-2.1A10 10 0 0 0 12 2zm0 2a8 8 0 0 1 5.8 13.5L15 14.7l-1.4 1.4 2.7 2.7A8 8 0 1 1 12 4z"></path>',
 	},
-	// Local request ledger glyph, deliberately not a claim of provider telemetry.
-	nvidia: {
-		viewBox: "0 0 24 24",
-		body: '<path d="M4 3h16v18H4V3zm2 2v14h12V5H6zm2 2h8v2H8V7zm0 4h8v2H8v-2zm0 4h5v2H8v-2z"></path>',
-	},
 	anthropic: {
 		viewBox: "0 0 24 24",
 		body: '<path d="M13.827 3.52h3.603L24 20h-3.603l-6.57-16.48zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 9.959L8.453 7.687 6.205 13.48H10.7z"></path>',
@@ -529,7 +524,6 @@ const PROVIDER_SVGS = {
 // neutral theme tokens, no brand colors.
 const PROVIDER_META = {
 	groq: { name: "Groq", mono: "GQ" },
-	nvidia: { name: "NVIDIA", mono: "NV" },
 	anthropic: { name: "Anthropic", mono: "A" },
 	"openai-codex": { name: "OpenAI Codex", mono: "O" },
 	nous: { name: "Nous Portal", mono: "N" },
