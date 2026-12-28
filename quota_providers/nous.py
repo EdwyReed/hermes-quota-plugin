@@ -52,6 +52,7 @@ def free_window(observation: Optional[FreeQuotaObservation] = None) -> QuotaWind
         return result
     result.used_percent = float(min(Decimal(100), used / limit * 100))
     result.reset_at = observation.reset_at
+    result.window_seconds = int(seconds)
     result.evidence = WindowEvidence(source=observation.source, numerator=text(used),
                                     denominator=text(limit), denominator_kind="provider-free-limit",
                                     window_seconds=text(seconds))
@@ -65,6 +66,12 @@ _GAUGE_TITLES = {
     "week": "This week",
     "month": "This month",
     "top_tier": "Large models (monthly)",
+}
+_GAUGE_WINDOW_SECONDS = {
+    "day": 86_400,
+    "week": 7 * 86_400,
+    "month": 30 * 86_400,
+    "top_tier": 30 * 86_400,
 }
 
 
@@ -101,7 +108,8 @@ def _gauge_window(gauge) -> Optional[QuotaWindow]:
         denominator_kind="provider-usage-bp",
     )
     return QuotaWindow(label=title, used_percent=float(Decimal(bp) / Decimal(100)),
-                       reset_at=_gauge_reset_iso(reset), evidence=evidence)
+                       reset_at=_gauge_reset_iso(reset), evidence=evidence,
+                       window_seconds=_GAUGE_WINDOW_SECONDS.get(gid))
 
 
 def usage_window_rows(account) -> list[QuotaWindow]:
@@ -151,6 +159,7 @@ def account_to_result(account, *, free_observation=None) -> QuotaResult:
         evidence.denominator_kind = "provider-monthly-grant-only-wallet"
         evidence.unknown_reason = None
         money.reset_at = getattr(sub, 'current_period_end', None)
+        money.window_seconds = 30 * 86_400
     elif balance is None:
         evidence.unknown_reason = "Balance not reported"
     elif purchased is not None and purchased != 0:

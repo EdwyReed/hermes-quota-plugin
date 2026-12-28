@@ -35,11 +35,16 @@ def _parse_billing(data: object) -> QuotaResult:
     period = cfg.get("currentPeriod")
     label = None
     reset = None
+    window_seconds = None
     if isinstance(period, dict):
-        label = {"USAGE_PERIOD_TYPE_WEEKLY": "Weekly Limit", "USAGE_PERIOD_TYPE_MONTHLY": "Monthly Limit"}.get(period.get("type"))
+        period_type = period.get("type")
+        if isinstance(period_type, str):
+            label = {"USAGE_PERIOD_TYPE_WEEKLY": "Weekly Limit", "USAGE_PERIOD_TYPE_MONTHLY": "Monthly Limit"}.get(period_type)
+            window_seconds = {"USAGE_PERIOD_TYPE_WEEKLY": 7 * 86_400, "USAGE_PERIOD_TYPE_MONTHLY": 30 * 86_400}.get(period_type)
         reset = _timestamp(period.get("end"))
     elif "monthlyLimit" in cfg and "used" in cfg:
         label = "Monthly Limit"
+        window_seconds = 30 * 86_400
         reset = _timestamp(cfg.get("billingPeriodEnd"))
     if label is None:
         return invalid
@@ -66,7 +71,7 @@ def _parse_billing(data: object) -> QuotaResult:
         return invalid
     evidence = WindowEvidence(source="xai-oauth-billing", unknown_reason="usage-percent-not-reported" if used is None else None)
     return QuotaResult(
-        label="grok", windows=[QuotaWindow(label, used, reset, evidence)],
+        label="grok", windows=[QuotaWindow(label, used, reset, evidence, window_seconds=window_seconds)],
         details=[],  # Provenance and unknown reason remain in window evidence.
     )
 

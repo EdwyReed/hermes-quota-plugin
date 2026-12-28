@@ -126,6 +126,7 @@ def _free_requests(label, data):
         label=f"{label} · {remaining} / {limit} left",
         used_percent=min(100.0, used / limit * 100) if limit > 0 else None,
         reset_at=reset.isoformat(),
+        window_seconds=86_400,
     )], None
 
 

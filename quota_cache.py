@@ -175,6 +175,10 @@ def _window_to_record(window) -> dict[str, Any]:
     record = {"label": window.label, "used_percent": window.used_percent, "reset_at": window.reset_at}
     if getattr(window, "evidence", None) is not None:
         record["evidence"] = asdict(window.evidence)
+    for key in ("key", "window_seconds"):
+        value = getattr(window, key, None)
+        if value is not None:
+            record[key] = value
     return record
 
 
@@ -201,21 +205,35 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
         record["account_id"] = res.account_id
     if res.local_requests is not None:
         record["local_requests"] = asdict(res.local_requests)
+    if res.observed_at:
+        record["observed_at"] = res.observed_at
+    if res.stale:
+        record["stale"] = True
+    if res.require_account_id:
+        record["require_account_id"] = True
     if res.accounts:
-        record["accounts"] = [
-            ({
-                "id": account.id,
-                "label": account.label,
-                "plan": account.plan,
-                "unavailable_reason": account.unavailable_reason,
-                "details": list(account.details or []),
-                "windows": [
-                    _window_to_record(w)
-                    for w in account.windows
-                ],
-            } if isinstance(account, QuotaAccount) else _result_to_record(account))
-            for account in res.accounts
-        ]
+        accounts_out = []
+        for account in res.accounts:
+            if isinstance(account, QuotaAccount):
+                acct_rec: dict[str, Any] = {
+                    "id": account.id,
+                    "label": account.label,
+                    "plan": account.plan,
+                    "unavailable_reason": account.unavailable_reason,
+                    "details": list(account.details or []),
+                    "windows": [
+                        _window_to_record(w)
+                        for w in account.windows
+                    ],
+                }
+                if account.observed_at:
+                    acct_rec["observed_at"] = account.observed_at
+                if account.stale:
+                    acct_rec["stale"] = True
+                accounts_out.append(acct_rec)
+            else:
+                accounts_out.append(_result_to_record(account))
+        record["accounts"] = accounts_out
     return record
 
 
@@ -278,7 +296,7 @@ def _expand_accounts(provider_id: str, record: Any) -> dict[str, Any]:
         reason = account.get("unavailable_reason")
         details = account.get("details")
         windows = account.get("windows")
-        rows[key] = {
+        row: dict[str, Any] = {
             "label": f"{base_label} · {account_label}" if account_label else base_label,
             "provider": provider_id,
             "account_id": account_id.strip() if isinstance(account_id, str) and account_id.strip() else None,
@@ -290,6 +308,11 @@ def _expand_accounts(provider_id: str, record: Any) -> dict[str, Any]:
             "account_balances": [],
             "api_calls_available": None,
         }
+        if isinstance(account.get("observed_at"), str) and account["observed_at"]:
+            row["observed_at"] = account["observed_at"]
+        if account.get("stale"):
+            row["stale"] = True
+        rows[key] = row
     return rows
 
 
@@ -522,8 +545,12 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
 
 
 def _record_history(cache: dict[str, Any]) -> None:
-    """Append this sweep's readings to the monitor's quota history (docs/monitor.md). Fail-open: history is a
-    by-product of the refresh and must never break or slow it beyond one local sqlite write."""
+    """Record the forecast observations and, if enrolled, the monitor chart samples."""
+    try:
+        from .quota_history import record_readings
+        record_readings(cache["providers"], cache["fetched_at"])
+    except Exception:
+        logger.debug("quota_cache ▸ forecast history record failed", exc_info=True)
     try:
         from .quota_monitor import quotas as monitor_quotas
         # next to the cache file this sweep wrote, so the history follows the cache's home
