@@ -23,6 +23,7 @@ from . import builtin  # noqa: F401
 from . import openrouter  # noqa: F401
 from . import kimi  # noqa: F401
 from . import gemini  # noqa: F401
+from . import google_ai_ultra  # noqa: F401
 from . import opencode_go  # noqa: F401
 from . import copilot  # noqa: F401
 from . import zai  # noqa: F401

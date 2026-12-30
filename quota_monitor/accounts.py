@@ -60,6 +60,7 @@ SIGNIN_HINTS: Dict[str, Dict[str, Any]] = {
     "anthropic": {"hermes": "anthropic", "settings": PROVIDERS_ACCOUNTS_PATH},
     "nous": {"hermes": "nous", "settings": PROVIDERS_ACCOUNTS_PATH},
     "openai-codex": {"hermes": "openai-codex", "settings": PROVIDERS_ACCOUNTS_PATH},
+    "google-ai-ultra": {"hermes": "google-ai-ultra", "settings": PROVIDERS_ACCOUNTS_PATH},
     "openrouter": {"hermes": "openrouter", "settings": PROVIDERS_KEYS_PATH},
     "kimi": {"hermes": "kimi-coding", "settings": PROVIDERS_KEYS_PATH},
     "zai": {"hermes": "zai", "settings": PROVIDERS_KEYS_PATH},
